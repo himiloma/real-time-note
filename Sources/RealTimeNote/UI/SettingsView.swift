@@ -23,6 +23,10 @@ struct SettingsView: View {
             WritingTemplatesSettingsTab()
                 .tabItem { Label("写作模板", systemImage: "doc.text") }
                 .tag("templates")
+
+            AboutSettingsTab()
+                .tabItem { Label("关于", systemImage: "info.circle") }
+                .tag("about")
         }
         .frame(width: 780, height: 640)
     }
@@ -949,6 +953,130 @@ private struct WritingTemplatesSettingsTab: View {
                 .padding(4)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
+        }
+    }
+}
+
+// MARK: - Tab 5: 关于
+
+private struct AboutSettingsTab: View {
+    private var appVersion: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "版本 \(short) (\(build))"
+    }
+
+    private var dataDirectoryURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("RealTimeNote", isDirectory: true)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                VStack(spacing: 10) {
+                    appIconView
+                    Text("RealTimeNote")
+                        .font(.title2.weight(.bold))
+                    Text(appVersion)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text("面向 Apple Silicon 的本地低延迟语音转写与 AI 实时撰稿工作台")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.top, 12)
+
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        infoRow("语音识别引擎", value: "macOS SpeechAnalyzer · WhisperKit (CoreML / ANE)")
+                        Divider()
+                        infoRow("音频采集与媒体", value: "AVAudioEngine · ScreenCaptureKit · AVFoundation")
+                        Divider()
+                        infoRow("智能撰稿后端", value: "Antigravity (agy) · 本地模型路径 · OpenAI 兼容服务")
+                        Divider()
+                        infoRow("数据存储", value: "全部会话与音频默认仅保存在本机")
+                    }
+                    .padding(6)
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        if let url = URL(string: "https://github.com/himiloma/real-time-note") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        Label("GitHub 仓库", systemImage: "link")
+                    }
+                    .controlSize(.regular)
+
+                    Button {
+                        try? FileManager.default.createDirectory(at: dataDirectoryURL, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(dataDirectoryURL)
+                    } label: {
+                        Label("打开本地数据目录", systemImage: "folder")
+                    }
+                    .controlSize(.regular)
+                }
+
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("开源组件致谢")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text("WhisperKit (Argmax, Inc.) · swift-transformers (Hugging Face) · swift-crypto · swift-collections")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(3)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+            }
+            .padding(.horizontal, 36)
+            .padding(.vertical, 20)
+            .frame(maxWidth: 620)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var appIconView: some View {
+        if let icon = NSApp.applicationIconImage,
+           Bundle.main.url(forResource: "AppIcon", withExtension: "icns") != nil {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 96, height: 96)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 19, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.accentColor.opacity(0.9), Color.indigo.opacity(0.85)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: "waveform.and.mic")
+                    .font(.system(size: 36, weight: .medium))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 84, height: 84)
+            .shadow(color: Color.accentColor.opacity(0.25), radius: 8, y: 3)
+        }
+    }
+
+    private func infoRow(_ title: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            Text(value)
+                .font(.callout)
+                .multilineTextAlignment(.trailing)
         }
     }
 }
