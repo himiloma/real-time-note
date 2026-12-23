@@ -325,13 +325,13 @@ private struct AIModelsSettingsTab: View {
 
                 DraftingSlotEditorView(
                     title: "实时整理模型",
-                    subtitle: "负责实时分段整理、重点标注与前置补录提炼",
+                    subtitle: "负责实时分段整理、重点标注与前置补录提炼（单批异常可自动跳过并支持后续一键重试）",
                     slot: $state.chunkSummarySlot
                 )
 
                 DraftingSlotEditorView(
                     title: "深度撰稿模型",
-                    subtitle: "负责会议纪要归并、新闻稿撰写与终稿审校",
+                    subtitle: "负责会议纪要归并、新闻稿撰写与终稿审校；任一模型异常时可随时在此切换后直接重试",
                     slot: $state.finalDraftSlot
                 )
             }
@@ -680,7 +680,7 @@ private struct ReadingAndGlossarySettingsTab: View {
                         Toggle("开启实时重点语句高亮", isOn: $state.chunkingConfig.enableLiveHighlight)
                             .font(.callout.weight(.semibold))
 
-                        Text("整理笔记时自动标出关键数据、结论与待办；你也可以在阅读画布中对任意段落手动标注，标注结果会自动回溯到逐字原稿。")
+                        Text("整理笔记时自动标出关键数据、结论与待办；也可在阅读画布中悬停任意段落点击高亮图标手动标注，标注结果自动回溯至逐字原稿。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -716,7 +716,7 @@ private struct ReadingAndGlossarySettingsTab: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("全局专有名词热词词表（每行一个）")
                             .font(.callout.weight(.semibold))
-                        Text("用于纠正人名、机构名、产品名与行业术语。单场笔记的临时热词可在阅读画布顶部的「热词」按钮中添加，两者自动合并生效。")
+                        Text("用于纠正人名、机构名、产品名与行业术语。单场笔记的临时热词可在阅读画布右上角「…」菜单中添加，两者自动合并生效。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $glossaryText)

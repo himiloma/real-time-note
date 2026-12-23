@@ -116,9 +116,19 @@ final class SessionStore: @unchecked Sendable {
             if !blocks.isEmpty {
                 out += "\n## 可读内容\n\n"
                 for b in blocks {
-                    let topic = (b.topic ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    out += "### [\(TranscriptFormat.timestamp(b.startTime))]" + (topic.isEmpty ? "" : " \(topic)") + "\n\n"
-                    out += Self.exportReadableText(b.text) + "\n\n"
+                    let sections = HighlightMarkup.splitTopicSections(initialTopic: b.topic, text: b.text)
+                    for (idx, section) in sections.enumerated() {
+                        let heading = (section.heading ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let body = Self.exportReadableText(section.body)
+                        if idx == 0 {
+                            out += "### [\(TranscriptFormat.timestamp(b.startTime))]" + (heading.isEmpty ? "" : " \(heading)") + "\n\n"
+                        } else if !heading.isEmpty {
+                            out += "### \(heading)\n\n"
+                        }
+                        if !body.isEmpty {
+                            out += body + "\n\n"
+                        }
+                    }
                 }
             }
         }
@@ -135,6 +145,80 @@ final class SessionStore: @unchecked Sendable {
                 }
                 out += "</details>\n"
             }
+        }
+        return out
+    }
+
+    /// Exports ONLY the Layer-2 cleaned blocks as a clean standalone Markdown document
+    /// (no Layer-3 draft, no raw transcript, and no leaked `【话题】` tags).
+    static func exportReadableMarkdown(session: NoteSession, includeTimestamps: Bool = false) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+
+        let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var out = "# \(title.isEmpty ? "未命名笔记" : title)\n\n"
+        out += "日期：\(formatter.string(from: session.createdAt))\n\n"
+
+        let blocks = session.cleanedBlocks
+            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .sorted { $0.startTime < $1.startTime }
+
+        guard !blocks.isEmpty else {
+            out += "_（尚未整理可读内容）_\n"
+            return out
+        }
+
+        for b in blocks {
+            let sections = HighlightMarkup.splitTopicSections(initialTopic: b.topic, text: b.text)
+            let startTS = TranscriptFormat.timestamp(b.startTime)
+            let endTS = TranscriptFormat.timestamp(b.endTime)
+            let tsRange = b.endTime > b.startTime ? "[\(startTS) – \(endTS)]" : "[\(startTS)]"
+
+            for (idx, section) in sections.enumerated() {
+                let heading = (section.heading ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let body = Self.exportReadableText(section.body)
+                if heading.isEmpty && body.isEmpty { continue }
+
+                if includeTimestamps {
+                    if idx == 0 {
+                        out += "### \(tsRange)" + (heading.isEmpty ? "" : " \(heading)") + "\n\n"
+                    } else if !heading.isEmpty {
+                        out += "### \(heading)\n\n"
+                    }
+                } else {
+                    if !heading.isEmpty {
+                        out += "## \(heading)\n\n"
+                    }
+                }
+
+                if !body.isEmpty {
+                    out += body + "\n\n"
+                }
+            }
+        }
+
+        return out.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+
+    /// Exports ONLY the raw final transcript segments as a standalone Markdown bullet list.
+    static func exportRawTranscriptMarkdown(session: NoteSession) -> String {
+        let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = title.isEmpty ? "未命名笔记" : title
+        var out = "# \(displayTitle) — 逐字原稿\n\n"
+
+        let finals = session.segments
+            .filter { $0.isFinal && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .sorted { $0.startTime < $1.startTime }
+
+        guard !finals.isEmpty else {
+            out += "_（暂无逐字原稿）_\n"
+            return out
+        }
+
+        for seg in finals {
+            let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            out += "- **[\(TranscriptFormat.timestamp(seg.startTime))]** \(seg.channel.displayTag) \(text)\n"
         }
         return out
     }

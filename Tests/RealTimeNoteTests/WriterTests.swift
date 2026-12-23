@@ -1991,4 +1991,327 @@ final class WriterTests: XCTestCase {
         XCTAssertTrue(md.contains("这是**加粗**、==数据增长20%==、**拍板立即上线**以及未闭合尾部。"))
         XCTAssertFalse(md.contains("!!"))
     }
+
+    // MARK: - HighlightMarkup.splitTopicSections
+
+    func testHighlightMarkupSplitTopicSections() {
+        // 1. Single leading topic
+        let single = HighlightMarkup.splitTopicSections(initialTopic: "开场白", text: "欢迎各位参加本次会议。")
+        XCTAssertEqual(single, [CleanedTopicSection(heading: "开场白", body: "欢迎各位参加本次会议。")])
+
+        // 2. Multiple inline 【话题】 headings inside one block + highlight markers preserved
+        let multiText = """
+        第一段总结核心背景。
+        【话题】预算评审
+        今年预算==提升至500万元==，需要重点关注。
+        【话题】**拍板行动项**
+        会议决定!!由张三周五前交付方案!!，并保留**周例会机制**。
+        """
+        let multi = HighlightMarkup.splitTopicSections(initialTopic: "项目背景", text: multiText)
+        XCTAssertEqual(multi.count, 3)
+        XCTAssertEqual(multi[0], CleanedTopicSection(heading: "项目背景", body: "第一段总结核心背景。"))
+        XCTAssertEqual(multi[1], CleanedTopicSection(heading: "预算评审", body: "今年预算==提升至500万元==，需要重点关注。"))
+        XCTAssertEqual(multi[2], CleanedTopicSection(heading: "拍板行动项",
+                                                     body: "会议决定!!由张三周五前交付方案!!，并保留**周例会机制**。"))
+        XCTAssertFalse(multi.map(\.body).joined().contains("【话题】"))
+
+        // 3. [话题] / 话题： / 话题: variants
+        let variantsText = """
+        [话题] 渠道拓展
+        华东区重点推进。
+        话题：组织架构
+        研发团队拆分为两组。
+        话题: 风险提示
+        注意供应链延期。
+        """
+        let variants = HighlightMarkup.splitTopicSections(initialTopic: nil, text: variantsText)
+        XCTAssertEqual(variants, [
+            CleanedTopicSection(heading: "渠道拓展", body: "华东区重点推进。"),
+            CleanedTopicSection(heading: "组织架构", body: "研发团队拆分为两组。"),
+            CleanedTopicSection(heading: "风险提示", body: "注意供应链延期。")
+        ])
+
+        // 4. Empty topic fallback
+        let fallback = HighlightMarkup.splitTopicSections(initialTopic: "   ", text: "纯正文没有话题标记。")
+        XCTAssertEqual(fallback, [CleanedTopicSection(heading: nil, body: "纯正文没有话题标记。")])
+    }
+
+    // MARK: - Transient Error Classification & Automatic Retry
+
+    func testIsTransientErrorClassification() {
+        let realAgyModelReloadMsg = #"invalid model selection (--model "gemini-4-hydrogen-high" --effort ""): model gemini-4-hydrogen-high is not recognized as a known model or custom model in settings"#
+        XCTAssertTrue(WritingPipeline.isTransientError(AgyBridgeError.processFailed(realAgyModelReloadMsg)))
+        XCTAssertTrue(WritingPipeline.isTransientError(WritingPipelineError.agent(realAgyModelReloadMsg)))
+        XCTAssertTrue(WritingPipeline.isTransientError(WritingPipelineError.emptyResponse))
+        XCTAssertTrue(WritingPipeline.isTransientError(AgyBridgeError.noResult))
+        XCTAssertTrue(WritingPipeline.isTransientError(AgyBridgeError.processFailed("退出码 1")))
+        XCTAssertTrue(WritingPipeline.isTransientError(OpenAICompatibleError.timedOut("http://127.0.0.1:11434/v1")))
+        XCTAssertTrue(WritingPipeline.isTransientError(OpenAICompatibleError.network("connection reset by peer")))
+        XCTAssertTrue(WritingPipeline.isTransientError(OpenAICompatibleError.http(status: 429, snippet: "rate limit exceeded")))
+        XCTAssertTrue(WritingPipeline.isTransientError(OpenAICompatibleError.http(status: 503, snippet: "temporarily unavailable")))
+        XCTAssertTrue(WritingPipeline.isTransientError(OpenAICompatibleError.http(status: 502, snippet: "Bad Gateway")))
+
+        // Non-transient errors must return false
+        XCTAssertFalse(WritingPipeline.isTransientError(CancellationError()))
+        XCTAssertFalse(WritingPipeline.isTransientError(WritingPipelineError.noContent))
+        XCTAssertFalse(WritingPipeline.isTransientError(AgyBridgeError.notInstalled))
+        XCTAssertFalse(WritingPipeline.isTransientError(LocalModelError.runtimeMissing(format: .gguf)))
+        XCTAssertFalse(WritingPipeline.isTransientError(LocalModelError.unknownFormat("/tmp/bad.txt")))
+        XCTAssertFalse(WritingPipeline.isTransientError(OpenAICompatibleError.http(status: 401, snippet: "Unauthorized")))
+        XCTAssertFalse(WritingPipeline.isTransientError(OpenAICompatibleError.http(status: 403, snippet: "Forbidden")))
+        XCTAssertFalse(WritingPipeline.isTransientError(AgyBridgeError.processFailed("认证过期，请在终端运行 agy login")))
+        XCTAssertFalse(WritingPipeline.isTransientError(AgyBridgeError.agentFailed("尚未登录 Antigravity")))
+        XCTAssertFalse(WritingPipeline.isTransientError(WritingPipelineError.agent("HTTP 401 unauthorized")))
+    }
+
+    private final class SequencedOutcomeProvider: DraftingProvider, @unchecked Sendable {
+        enum Outcome: Sendable {
+            case succeed(String)
+            case fail(Error, partialBeforeFail: String? = nil)
+        }
+
+        let supportsNativeConversationMemory = false
+        private let lock = NSLock()
+        private let handler: @Sendable (Int, DraftingRequest) -> Outcome
+        private var _callCount = 0
+
+        var callCount: Int { lock.lock(); defer { lock.unlock() }; return _callCount }
+
+        init(handler: @escaping @Sendable (Int, DraftingRequest) -> Outcome) {
+            self.handler = handler
+        }
+
+        func cancelCurrent() {}
+
+        func stream(_ request: DraftingRequest) -> AsyncThrowingStream<AgyStreamEvent, Error> {
+            lock.lock()
+            _callCount += 1
+            let n = _callCount
+            lock.unlock()
+            let outcome = handler(n, request)
+            return AsyncThrowingStream { c in
+                switch outcome {
+                case .succeed(let text):
+                    c.yield(.textDelta(text))
+                    c.yield(.completed(fullText: text, conversationId: nil))
+                    c.finish()
+                case .fail(let error, let partial):
+                    if let partial {
+                        c.yield(.textDelta(partial))
+                    }
+                    c.finish(throwing: error)
+                }
+            }
+        }
+    }
+
+    func testAutomaticRetrySucceedsOnThirdAttemptAndDoesNotRetryNonTransient() async throws {
+        let savedDelays = WritingPipeline.retryDelaysSeconds
+        WritingPipeline.retryDelaysSeconds = [0, 0]
+        defer { WritingPipeline.retryDelaysSeconds = savedDelays }
+
+        let transientErr = AgyBridgeError.processFailed(
+            #"invalid model selection (--model "gemini-4-hydrogen-high" --effort ""): model gemini-4-hydrogen-high is not recognized as a known model or custom model in settings"#
+        )
+        let retryingProvider = SequencedOutcomeProvider { attempt, _ in
+            if attempt <= 2 {
+                return .fail(transientErr, partialBeforeFail: "半截脏数据")
+            }
+            return .succeed("【话题】重试恢复\n第三次尝试洗稿成功。")
+        }
+        let pipeline = WritingPipeline(providerResolver: { _ in retryingProvider })
+        let res = try await pipeline.washChunk(
+            segments: [seg("这是一段测试自动重试的原始语音转写。", start: 10)],
+            style: .conciseReadable,
+            previousContext: "",
+            config: ChunkingConfig(),
+            sessionGlossary: [],
+            slot: slot("A"),
+            onPartial: { _ in }
+        )
+        XCTAssertEqual(retryingProvider.callCount, 3)
+        XCTAssertEqual(res.topic, "重试恢复")
+        XCTAssertEqual(res.text, "第三次尝试洗稿成功。")
+        XCTAssertFalse(res.text.contains("半截脏数据"))
+
+        // Non-transient error stops immediately without retrying
+        let fatalProvider = SequencedOutcomeProvider { _, _ in
+            .fail(AgyBridgeError.notInstalled)
+        }
+        let fatalPipeline = WritingPipeline(providerResolver: { _ in fatalProvider })
+        do {
+            _ = try await fatalPipeline.washChunk(
+                segments: [seg("测试非瞬态错误", start: 20)],
+                style: .conciseReadable,
+                previousContext: "",
+                config: ChunkingConfig(),
+                sessionGlossary: [],
+                slot: slot("A"),
+                onPartial: { _ in }
+            )
+            XCTFail("expected AgyBridgeError.notInstalled")
+        } catch AgyBridgeError.notInstalled {
+            XCTAssertEqual(fatalProvider.callCount, 1)
+        }
+    }
+
+    // MARK: - Batch Washing Resilience
+
+    func testWashSegmentsInBatchesSkipsSingleFailedBatchAndAbortsOnThreeConsecutiveFailures() async throws {
+        let savedDelays = WritingPipeline.retryDelaysSeconds
+        WritingPipeline.retryDelaysSeconds = [0, 0]
+        defer { WritingPipeline.retryDelaysSeconds = savedDelays }
+
+        // Build 9 segments of 170 chars => 3 batches of 3 segments (~510 chars each)
+        let threeBatchSegs = (0..<9).map { idx in
+            seg("BATCH_SEG_\(idx)_" + String(repeating: "字", count: 160), start: TimeInterval(idx * 10))
+        }
+        let expectedBatches = WritingPipeline.batchSegmentsForWashing(threeBatchSegs)
+        XCTAssertEqual(expectedBatches.count, 3)
+
+        let transientErr = AgyBridgeError.processFailed("503 service temporarily unavailable")
+        let partialFailProvider = SequencedOutcomeProvider { _, req in
+            // Fail all retry attempts for batch 2 (which contains BATCH_SEG_3_)
+            if req.userPrompt.contains("BATCH_SEG_3_") {
+                return .fail(transientErr)
+            }
+            if req.userPrompt.contains("BATCH_SEG_0_") {
+                return .succeed("【话题】第一批\n第一批整理完成。")
+            }
+            return .succeed("【话题】第三批\n第三批整理完成。")
+        }
+
+        final class BatchCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var blocks: [CleanedBlock] = []
+            var warnings: [String] = []
+            func addBlock(_ b: CleanedBlock) { lock.lock(); blocks.append(b); lock.unlock() }
+            func addWarning(_ w: String) { lock.lock(); warnings.append(w); lock.unlock() }
+        }
+
+        let col = BatchCollector()
+        let pipeline = WritingPipeline(providerResolver: { _ in partialFailProvider })
+        try await pipeline.washSegmentsInBatches(
+            segments: threeBatchSegs,
+            style: .conciseReadable,
+            config: ChunkingConfig(),
+            sessionGlossary: [],
+            slot: slot("A"),
+            onProgress: { _ in },
+            onBlock: { col.addBlock($0) },
+            continueOnBatchError: true,
+            onBatchWarning: { col.addWarning($0) }
+        )
+
+        XCTAssertEqual(col.blocks.count, 2)
+        XCTAssertEqual(col.blocks.map(\.topic), ["第一批", "第三批"])
+        XCTAssertEqual(col.warnings.count, 1)
+        XCTAssertTrue(col.warnings[0].contains("第 2/3 批整理失败已跳过"))
+        XCTAssertTrue(col.warnings[0].contains("整理剩余"))
+
+        let coveredIDs = Set(col.blocks.flatMap(\.sourceSegmentIDs))
+        for s in expectedBatches[0] { XCTAssertTrue(coveredIDs.contains(s.id)) }
+        for s in expectedBatches[1] { XCTAssertFalse(coveredIDs.contains(s.id), "failed batch segment must stay uncovered") }
+        for s in expectedBatches[2] { XCTAssertTrue(coveredIDs.contains(s.id)) }
+        // 1 call for batch 1 + 3 attempts for batch 2 + 1 call for batch 3 = 5
+        XCTAssertEqual(partialFailProvider.callCount, 5)
+
+        // Part 2: 5 batches where backend is completely down -> aborts early after 3 consecutive failures
+        let fiveBatchSegs = (0..<15).map { idx in
+            seg("FAIL_SEG_\(idx)_" + String(repeating: "字", count: 160), start: TimeInterval(idx * 10))
+        }
+        XCTAssertEqual(WritingPipeline.batchSegmentsForWashing(fiveBatchSegs).count, 5)
+
+        let deadProvider = SequencedOutcomeProvider { _, _ in .fail(transientErr) }
+        let deadCol = BatchCollector()
+        let deadPipeline = WritingPipeline(providerResolver: { _ in deadProvider })
+        do {
+            try await deadPipeline.washSegmentsInBatches(
+                segments: fiveBatchSegs,
+                style: .conciseReadable,
+                config: ChunkingConfig(),
+                sessionGlossary: [],
+                slot: slot("A"),
+                onProgress: { _ in },
+                onBlock: { deadCol.addBlock($0) },
+                continueOnBatchError: true,
+                onBatchWarning: { deadCol.addWarning($0) }
+            )
+            XCTFail("expected early abort after 3 consecutive failures")
+        } catch {
+            XCTAssertEqual(deadCol.blocks.count, 0)
+            XCTAssertEqual(deadCol.warnings.count, 3)
+            XCTAssertEqual(deadProvider.callCount, 9) // 3 batches x 3 attempts, batches 4 & 5 skipped
+        }
+    }
+
+    // MARK: - Clean Standalone Exports
+
+    func testStandaloneReadableAndRawTranscriptExports() {
+        let fixedDate = Date(timeIntervalSince1970: 1_760_000_000)
+        var s = NoteSession(title: "季度产品复盘", createdAt: fixedDate, updatedAt: fixedDate,
+                            sourceDescription: "系统音频", draftMarkdown: "右侧草稿不应泄露",
+                            writingMode: .meetingMinutes)
+        s.outputsByMode = ["meetingMinutes": "## 议题进展\n右侧纪要也不应泄露"]
+        s.cleanedBlocks = [
+            CleanedBlock(
+                startTime: 70, endTime: 120, topic: "业绩回顾",
+                text: "本季营收==增长25%==，表现超预期。\n【话题】产品规划\n团队决定!!下周五前上线V2!!，并强化**核心体验**。",
+                sourceSegmentIDs: [], style: .conciseReadable
+            ),
+            CleanedBlock(
+                startTime: 5, endTime: 30, topic: nil,
+                text: "开场同步会议议程。",
+                sourceSegmentIDs: [], style: .conciseReadable
+            )
+        ]
+        s.segments = [
+            TranscriptSegment(startTime: 65, endTime: 70, text: "第二条原话内容", isFinal: true, channel: .systemAudio),
+            TranscriptSegment(startTime: 3, endTime: 5, text: "第一条原话内容", isFinal: true, channel: .microphone),
+            TranscriptSegment(startTime: 8, endTime: 9, text: "临时未完成句", isFinal: false, channel: .microphone)
+        ]
+
+        // 1. exportReadableMarkdown(includeTimestamps: false) — default publication-ready mode
+        let clean = SessionStore.exportReadableMarkdown(session: s)
+        XCTAssertTrue(clean.hasPrefix("# 季度产品复盘\n\n日期："))
+        XCTAssertTrue(clean.contains("开场同步会议议程。"))
+        XCTAssertTrue(clean.contains("## 业绩回顾\n\n本季营收==增长25%==，表现超预期。"))
+        XCTAssertTrue(clean.contains("## 产品规划\n\n团队决定**下周五前上线V2**，并强化**核心体验**。"))
+        XCTAssertFalse(clean.contains("【话题】"))
+        XCTAssertFalse(clean.contains("!!"))
+        XCTAssertFalse(clean.contains("[00:"))
+        XCTAssertFalse(clean.contains("[01:"))
+        XCTAssertFalse(clean.contains("[02:"))
+        XCTAssertFalse(clean.contains("右侧草稿不应泄露"))
+        XCTAssertFalse(clean.contains("右侧纪要也不应泄露"))
+        XCTAssertFalse(clean.contains("第一条原话内容"))
+        XCTAssertLessThan(clean.range(of: "开场同步会议议程。")!.lowerBound,
+                          clean.range(of: "## 业绩回顾")!.lowerBound)
+        XCTAssertLessThan(clean.range(of: "## 业绩回顾")!.lowerBound,
+                          clean.range(of: "## 产品规划")!.lowerBound)
+
+        // 2. exportReadableMarkdown(includeTimestamps: true)
+        let timed = SessionStore.exportReadableMarkdown(session: s, includeTimestamps: true)
+        XCTAssertTrue(timed.contains("### [00:05 – 00:30]\n\n开场同步会议议程。"))
+        XCTAssertTrue(timed.contains("### [01:10 – 02:00] 业绩回顾\n\n本季营收==增长25%==，表现超预期。"))
+        XCTAssertTrue(timed.contains("### 产品规划\n\n团队决定**下周五前上线V2**，并强化**核心体验**。"))
+        XCTAssertFalse(timed.contains("【话题】"))
+        XCTAssertFalse(timed.contains("右侧纪要也不应泄露"))
+        XCTAssertFalse(timed.contains("第一条原话内容"))
+
+        // 3. exportRawTranscriptMarkdown
+        let raw = SessionStore.exportRawTranscriptMarkdown(session: s)
+        XCTAssertTrue(raw.hasPrefix("# 季度产品复盘 — 逐字原稿\n\n"))
+        XCTAssertTrue(raw.contains("- **[00:03]** [麦克风] 第一条原话内容"))
+        XCTAssertTrue(raw.contains("- **[01:05]** [系统音频] 第二条原话内容"))
+        XCTAssertFalse(raw.contains("临时未完成句"))
+        XCTAssertLessThan(raw.range(of: "第一条原话内容")!.lowerBound,
+                          raw.range(of: "第二条原话内容")!.lowerBound)
+
+        // 4. Existing exportMarkdown Layer-2 also splits inline 【话题】 without leaking raw tag
+        let combined = SessionStore.exportMarkdown(session: s, includeTranscript: false, includeReadable: true)
+        XCTAssertTrue(combined.contains("### [01:10] 业绩回顾"))
+        XCTAssertTrue(combined.contains("### 产品规划"))
+        XCTAssertFalse(combined.contains("【话题】"))
+    }
 }

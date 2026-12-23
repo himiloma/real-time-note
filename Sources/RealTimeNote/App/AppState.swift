@@ -46,6 +46,33 @@ private actor BackfillSegmentCollector {
     }
 }
 
+/// Collects partial batch warnings safely across concurrency boundaries.
+private actor BatchWarningCollector {
+    private var warnings: [String] = []
+    func append(_ message: String) { warnings.append(message) }
+    func all() -> [String] { warnings }
+}
+
+private enum BackfillPipelineError: LocalizedError {
+    case writerNotReady
+    case allBatchesFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .writerNotReady:
+            return "AI 整理模型尚未就绪，请在「设置 → AI 模型」配置后点击重试。"
+        case .allBatchesFailed(let detail):
+            return detail.isEmpty ? "分段整理全部失败，请检查模型配置后重试。" : detail
+        }
+    }
+}
+
+enum ReadingViewMode: String, CaseIterable, Identifiable, Sendable {
+    case readable = "整理笔记"
+    case raw = "逐字原稿"
+    var id: String { rawValue }
+}
+
 /// Central orchestrator: audio capture -> ASR engines -> transcript -> writer pipeline -> draft.
 @MainActor
 @Observable
@@ -74,7 +101,8 @@ final class AppState {
     // MARK: - UI layout preferences (#12)
 
     var showDraftPane = true { didSet { persistPrefs() } }
-    var showRawDrawer = false
+    var readingViewMode: ReadingViewMode = .readable
+    var highlightedRawSegmentID: UUID? = nil
     /// Selected tab of the Settings window ("general" | "models" | "reading" | "templates").
     var settingsTab = "general"
 
@@ -131,7 +159,12 @@ final class AppState {
     /// Bumped whenever a model download/prepare finishes so settings views can refresh badges.
     var modelRevision = 0
 
-    var errorBanner: String?
+    var errorBanner: String? {
+        didSet {
+            if errorBanner == nil { lastFailedRetryAction = nil }
+        }
+    }
+    var lastFailedRetryAction: (@MainActor () -> Void)? = nil
 
     // MARK: - Private
 
@@ -160,6 +193,7 @@ final class AppState {
     @ObservationIgnored private var autoFlushBlockedUntil = Date.distantPast
     @ObservationIgnored private var importTask: Task<Void, Never>?
     @ObservationIgnored private var backfillTask: Task<Void, Never>?
+    @ObservationIgnored private var highlightClearTask: Task<Void, Never>?
 
     private enum Key {
         static let source = "pref.sourceMode"
@@ -312,14 +346,39 @@ final class AppState {
         WritingPipeline.template(for: selectedWritingMode, in: templates)
     }
 
+    /// Backfill tracks currently queued or being processed by the background worker.
+    var activeBackfillTrackIDs: Set<UUID> {
+        let activeStatuses: Set<BackfillTrackStatus> = [.queued, .transcribing, .washing, .summarizing]
+        return Set(session.audioTracks.filter {
+            $0.kind == .backfillFile && activeStatuses.contains($0.status)
+        }.map(\.id))
+    }
+
+    private var backfillTrackIDs: Set<UUID> {
+        Set(session.audioTracks.filter { $0.kind == .backfillFile }.map(\.id))
+    }
+
+    var failedBackfillTracks: [AudioSourceTrack] {
+        session.audioTracks.filter { $0.kind == .backfillFile && $0.status == .failed }
+    }
+
+    /// Final, unsent LIVE segments only (excludes all `.backfillFile` tracks so live auto-flush never collides with backfill).
     var pendingSegments: [TranscriptSegment] {
-        session.segments.filter {
-            $0.isFinal && !$0.isSentToWriter && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let backfillIDs = backfillTrackIDs
+        return session.segments.filter { seg in
+            seg.isFinal
+                && !seg.isSentToWriter
+                && !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (seg.sourceTrackID.map { !backfillIDs.contains($0) } ?? true)
         }
     }
 
     var pendingChars: Int {
-        pendingSegments.reduce(0) { $0 + $1.text.trimmingCharacters(in: .whitespacesAndNewlines).count }
+        combinedCharCount(pendingSegments)
+    }
+
+    private func combinedCharCount(_ segments: [TranscriptSegment]) -> Int {
+        segments.reduce(0) { $0 + $1.text.trimmingCharacters(in: .whitespacesAndNewlines).count }
     }
 
     /// Ids of raw segments already covered by a cleaned block.
@@ -327,16 +386,39 @@ final class AppState {
         Set(session.cleanedBlocks.flatMap(\.sourceSegmentIDs))
     }
 
-    /// Final, non-empty raw segments that no cleaned block covers yet.
+    /// Final, non-empty raw segments not yet covered by a cleaned block, excluding tracks currently being washed by background backfill.
     var unwashedFinalSegments: [TranscriptSegment] {
         let covered = washedSegmentIDs
-        return session.segments.filter {
-            $0.isFinal && !covered.contains($0.id)
-                && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let activeBackfills = activeBackfillTrackIDs
+        return session.segments.filter { seg in
+            seg.isFinal
+                && !covered.contains(seg.id)
+                && !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (seg.sourceTrackID.map { !activeBackfills.contains($0) } ?? true)
         }
     }
 
     var hasUnwashedSegments: Bool { !unwashedFinalSegments.isEmpty }
+
+    func jumpToRawSegment(id: UUID) {
+        readingViewMode = .raw
+        highlightedRawSegmentID = id
+        highlightClearTask?.cancel()
+        highlightClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.8))
+            guard let self, !Task.isCancelled else { return }
+            if self.highlightedRawSegmentID == id {
+                self.highlightedRawSegmentID = nil
+            }
+        }
+    }
+
+    func triggerLastFailedRetry() {
+        let action = lastFailedRetryAction
+        errorBanner = nil
+        lastFailedRetryAction = nil
+        action?()
+    }
 
     /// True when new blocks are merged live into the meeting minutes.
     var isLiveMinutesActive: Bool {
@@ -853,13 +935,20 @@ final class AppState {
         guard !isGeneratingDraft, !isImportingFile else { return }
         guard Date() >= autoFlushBlockedUntil else { return }
         guard ensureWriterReady(silent: true, slots: [chunkSummarySlot]) else { return }
+        // Only inspect LIVE pending segments so background backfill segments are never swept into a giant live wash.
+        let liveCandidates = pendingSegments
         guard let chunk = WritingPipeline.evaluateAutoFlush(
-            segments: session.segments, lastSegmentDate: lastSegmentActivity,
+            segments: liveCandidates, lastSegmentDate: lastSegmentActivity,
             now: Date(), config: chunkingConfig), !chunk.isEmpty else { return }
-        runWash(chunk: chunk, isAuto: true)
+        if combinedCharCount(chunk) > 900 {
+            runBatchWash(segments: chunk, sourceTrackID: chunk.first?.sourceTrackID ?? liveTrackID,
+                         thenGenerateDraft: false, isAuto: true)
+        } else {
+            runWash(chunk: chunk, isAuto: true)
+        }
     }
 
-    /// ⌘↩ — organize every unsent finalized segment now (layer 2).
+    /// ⌘↩ — organize every unsent finalized live segment now (layer 2).
     func flushPendingChunkManually() {
         let chunk = pendingSegments
         guard !chunk.isEmpty else {
@@ -872,7 +961,12 @@ final class AppState {
             return
         }
         guard ensureWriterReady(silent: false, slots: [chunkSummarySlot]) else { return }
-        runWash(chunk: chunk, isAuto: false)
+        if combinedCharCount(chunk) > 900 {
+            runBatchWash(segments: chunk, sourceTrackID: chunk.first?.sourceTrackID ?? liveTrackID,
+                         thenGenerateDraft: false, isAuto: false)
+        } else {
+            runWash(chunk: chunk, isAuto: false)
+        }
     }
 
     // MARK: Job bookkeeping
@@ -882,6 +976,8 @@ final class AppState {
         isGeneratingDraft = true
         userCancelledWriter = false
         writerStatusMessage = status
+        errorBanner = nil
+        lastFailedRetryAction = nil
     }
 
     private func endJob(succeeded: Bool, cancelled: Bool) {
@@ -974,6 +1070,9 @@ final class AppState {
                 }
                 if !cancelled {
                     owner.errorBanner = "整理失败：\(failure?.localizedDescription ?? "返回为空")"
+                    owner.lastFailedRetryAction = { [weak owner] in
+                        owner?.flushPendingChunkManually()
+                    }
                     if isAuto { owner.autoFlushBlockedUntil = Date().addingTimeInterval(30) }
                 }
                 owner.endJob(succeeded: false, cancelled: cancelled)
@@ -1017,6 +1116,9 @@ final class AppState {
                         owner.setOutput(existing, for: .meetingMinutes)
                         if !phase2Cancelled {
                             owner.errorBanner = "会议纪要更新失败：\(error.localizedDescription)"
+                            owner.lastFailedRetryAction = { [weak owner] in
+                                owner?.consolidateMeetingMinutesNow()
+                            }
                             if isAuto { owner.autoFlushBlockedUntil = Date().addingTimeInterval(30) }
                         }
                     }
@@ -1041,24 +1143,29 @@ final class AppState {
 
     // MARK: Layer 2 — batch organize (imports / manual)
 
-    /// 整理全文: organizes every final segment not yet covered by a cleaned block.
+    /// 整理全文 / 整理剩余: organizes every final segment not yet covered by a cleaned block.
     func washPendingTranscript() {
         runBatchWash(thenGenerateDraft: false)
     }
 
-    private func runBatchWash(thenGenerateDraft: Bool) {
+    private func runBatchWash(
+        segments explicitSegments: [TranscriptSegment]? = nil,
+        sourceTrackID: UUID? = nil,
+        thenGenerateDraft: Bool,
+        isAuto: Bool = false
+    ) {
         guard !isGeneratingDraft else {
             errorBanner = "正在整理或撰稿，请等待完成或先停止。"
             return
         }
-        let segs = unwashedFinalSegments
+        let segs = explicitSegments ?? unwashedFinalSegments
         guard !segs.isEmpty else {
             if thenGenerateDraft { generateFullDraft(isFinalPolish: false) }
             else { errorBanner = "没有需要整理的逐字原稿。" }
             return
         }
-        guard ensureWriterReady(silent: false, slots: [chunkSummarySlot]) else { return }
-        beginJob(status: "正在整理全文（\(segs.count) 段）…")
+        guard ensureWriterReady(silent: isAuto, slots: [chunkSummarySlot]) else { return }
+        beginJob(status: "正在分批整理（\(segs.count) 句）…")
 
         let jobSessionID = session.id
         let style = session.cleaningStyle
@@ -1068,6 +1175,7 @@ final class AppState {
         let config = chunkingConfig
         let slot = chunkSummarySlot
         let pipeline = self.pipeline
+        let warningCollector = BatchWarningCollector()
         let owner = self
 
         writerTask = Task {
@@ -1077,25 +1185,48 @@ final class AppState {
                     segments: segs, style: style, config: config, sessionGlossary: glossary,
                     slot: slot, previousContext: previousContext,
                     priorContextSummary: priorSummary,
-                    sourceTrackID: nil, priority: .high,
+                    sourceTrackID: sourceTrackID, priority: .high,
                     onProgress: { msg in hopToMain { owner.writerStatusMessage = msg } },
                     onBlock: { block in
                         hopToMain {
                             guard owner.session.id == jobSessionID else { return }
-                            owner.insertCleanedBlockSorted(block)
-                            owner.backMapHighlightsForBlock(block)
-                            let ids = Set(block.sourceSegmentIDs)
+                            var b = block
+                            if b.sourceTrackID == nil {
+                                let ids = Set(b.sourceSegmentIDs)
+                                b.sourceTrackID = owner.session.segments.first(where: { ids.contains($0.id) })?.sourceTrackID
+                            }
+                            owner.insertCleanedBlockSorted(b)
+                            owner.backMapHighlightsForBlock(b)
+                            let ids = Set(b.sourceSegmentIDs)
                             for i in owner.session.segments.indices where ids.contains(owner.session.segments[i].id) {
                                 owner.session.segments[i].isSentToWriter = true
                             }
+                        }
+                    },
+                    continueOnBatchError: true,
+                    onBatchWarning: { warning in
+                        Task { await warningCollector.append(warning) }
+                        hopToMain {
+                            guard owner.session.id == jobSessionID else { return }
+                            owner.writerStatusMessage = warning
                         }
                     })
             } catch {
                 failure = error
             }
+            let warnings = await warningCollector.all()
             let cancelled = owner.userCancelledWriter || failure is CancellationError || Task.isCancelled
             if let failure, !cancelled, owner.session.id == jobSessionID {
-                owner.errorBanner = "整理全文失败：\(failure.localizedDescription)"
+                owner.errorBanner = "整理失败：\(failure.localizedDescription)"
+                owner.lastFailedRetryAction = { [weak owner] in
+                    owner?.runBatchWash(thenGenerateDraft: thenGenerateDraft)
+                }
+                if isAuto { owner.autoFlushBlockedUntil = Date().addingTimeInterval(30) }
+            } else if !warnings.isEmpty, !cancelled, owner.session.id == jobSessionID {
+                owner.errorBanner = "整理完成，但有 \(warnings.count) 个批次遇到问题（其余已保留）：\(warnings.first ?? "")"
+                owner.lastFailedRetryAction = { [weak owner] in
+                    owner?.washPendingTranscript()
+                }
             }
             let ok = failure == nil
             owner.endJob(succeeded: ok, cancelled: cancelled)
@@ -1180,6 +1311,9 @@ final class AppState {
                     owner.setOutput(backup, for: mode)
                     if !cancelled {
                         owner.errorBanner = "生成失败：\(failure?.localizedDescription ?? "返回了空内容")"
+                        owner.lastFailedRetryAction = { [weak owner] in
+                            owner?.generateFullDraft(isFinalPolish: isFinalPolish)
+                        }
                     }
                 }
             }
@@ -1283,6 +1417,22 @@ final class AppState {
         }
     }
 
+    /// Retries a failed backfill track. If its segments were already transcribed, skips ASR and resumes directly from washing + summarizing.
+    func retryBackfillTrack(id: UUID) {
+        guard let idx = session.audioTracks.firstIndex(where: { $0.id == id && $0.kind == .backfillFile }) else { return }
+        guard session.audioTracks[idx].status == .failed else { return }
+        let hasExistingSegments = session.segments.contains {
+            $0.sourceTrackID == id && $0.isFinal && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        session.audioTracks[idx].errorMessage = nil
+        session.audioTracks[idx].status = .queued
+        session.audioTracks[idx].progress = hasExistingSegments ? 0.56 : 0
+        errorBanner = nil
+        lastFailedRetryAction = nil
+        saveNow()
+        startBackfillWorkerIfNeeded(sessionID: session.id)
+    }
+
     private func startBackfillWorkerIfNeeded(sessionID: UUID) {
         guard backfillTask == nil else { return }
         isBackfilling = true
@@ -1315,129 +1465,156 @@ final class AppState {
             let trackID = nextTrack.id
             let trackURL = URL(fileURLWithPath: nextTrack.filePath)
             let trackName = nextTrack.displayName
-            updateTrack(id: trackID) { t in
-                t.status = .transcribing
-                t.progress = 0.02
-                t.errorMessage = nil
-            }
 
             do {
                 try Task.checkCancellation()
 
-                // Zero-contention engine selection: if live recording uses WhisperKit, prefer SpeechAnalyzer if ready
-                // so background backfill never contends for WhisperInferenceGate.
-                let locale = selectedLanguage.locale
-                syncWhisperSettings()
-                let engine: any TranscriptionEngine
-                if isRecording && selectedEngineKind == .whisperKit {
-                    let sa = EngineRegistry.shared.makeEngine(for: .speechAnalyzer)
-                    if await sa.checkReadiness(locale: locale).ready {
-                        engine = sa
+                // Resume optimization: if segments for this track already exist (e.g. failed during wash/summarize),
+                // skip re-transcribing and wash only uncovered segments!
+                let existingTrackSegments = session.segments
+                    .filter { $0.sourceTrackID == trackID && $0.isFinal && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    .sorted { $0.startTime < $1.startTime }
+
+                let segmentsToWash: [TranscriptSegment]
+                let currentOffset: TimeInterval
+
+                if !existingTrackSegments.isEmpty {
+                    currentOffset = session.audioTracks.first(where: { $0.id == trackID })?.timelineOffset ?? 0
+                    let covered = washedSegmentIDs
+                    segmentsToWash = existingTrackSegments.filter { !covered.contains($0.id) }
+                } else {
+                    updateTrack(id: trackID) { t in
+                        t.status = .transcribing
+                        t.progress = 0.02
+                        t.errorMessage = nil
+                    }
+
+                    // Zero-contention engine selection: if live recording uses WhisperKit, prefer SpeechAnalyzer if ready
+                    // so background backfill never contends for WhisperInferenceGate.
+                    let locale = selectedLanguage.locale
+                    syncWhisperSettings()
+                    let engine: any TranscriptionEngine
+                    if isRecording && selectedEngineKind == .whisperKit {
+                        let sa = EngineRegistry.shared.makeEngine(for: .speechAnalyzer)
+                        if await sa.checkReadiness(locale: locale).ready {
+                            engine = sa
+                        } else {
+                            engine = EngineRegistry.shared.makeEngine(for: selectedEngineKind)
+                        }
                     } else {
                         engine = EngineRegistry.shared.makeEngine(for: selectedEngineKind)
                     }
-                } else {
-                    engine = EngineRegistry.shared.makeEngine(for: selectedEngineKind)
-                }
 
-                // Step 1: Transcribe the backfill file.
-                let collector = BackfillSegmentCollector()
-                let owner = self
-                try await engine.transcribeFile(
-                    url: trackURL,
-                    locale: locale,
-                    onSegment: { seg in
-                        Task { await collector.upsert(seg) }
-                    },
-                    onProgress: { p in
-                        let frac = 0.04 + min(1, max(0, p.fractionCompleted)) * 0.50
-                        hopToMain {
-                            guard owner.session.id == sessionID else { return }
-                            owner.updateTrack(id: trackID) { t in
-                                t.progress = max(t.progress, frac)
+                    // Step 1: Transcribe the backfill file.
+                    let collector = BackfillSegmentCollector()
+                    let owner = self
+                    try await engine.transcribeFile(
+                        url: trackURL,
+                        locale: locale,
+                        onSegment: { seg in
+                            Task { await collector.upsert(seg) }
+                        },
+                        onProgress: { p in
+                            let frac = 0.04 + min(1, max(0, p.fractionCompleted)) * 0.50
+                            hopToMain {
+                                guard owner.session.id == sessionID else { return }
+                                owner.updateTrack(id: trackID) { t in
+                                    t.progress = max(t.progress, frac)
+                                }
                             }
                         }
-                    }
-                )
-
-                try Task.checkCancellation()
-                guard session.id == sessionID else { return }
-
-                let rawCollected = await collector.finalizedSegments()
-
-                // If asset duration probe returned 0, infer duration from transcribed segments and recompute offsets.
-                let inferredDuration = rawCollected.map(\.endTime).max() ?? 0
-                if let idx = session.audioTracks.firstIndex(where: { $0.id == trackID }),
-                   session.audioTracks[idx].duration <= 0, inferredDuration > 0 {
-                    session.audioTracks[idx].duration = inferredDuration
-                    let (ordered, deltas) = TimelineMerger.recomputeTrackOffsets(session.audioTracks)
-                    session.audioTracks = ordered
-                    let liveID = liveTrackID ?? ordered.first(where: { $0.kind == .liveRecording })?.id
-                    if let liveID, let liveDelta = deltas[liveID], liveDelta != 0 {
-                        recordingTimeOffset += liveDelta
-                    }
-                    var segs = session.segments
-                    var blocks = session.cleanedBlocks
-                    TimelineMerger.shiftTimeline(
-                        segments: &segs, blocks: &blocks,
-                        deltasByTrackID: deltas, legacyLiveTrackID: liveID
                     )
-                    session.segments = segs
-                    session.cleanedBlocks = blocks
+
+                    try Task.checkCancellation()
+                    guard session.id == sessionID else { return }
+
+                    let rawCollected = await collector.finalizedSegments()
+
+                    // If asset duration probe returned 0, infer duration from transcribed segments and recompute offsets.
+                    let inferredDuration = rawCollected.map(\.endTime).max() ?? 0
+                    if let idx = session.audioTracks.firstIndex(where: { $0.id == trackID }),
+                       session.audioTracks[idx].duration <= 0, inferredDuration > 0 {
+                        session.audioTracks[idx].duration = inferredDuration
+                        let (ordered, deltas) = TimelineMerger.recomputeTrackOffsets(session.audioTracks)
+                        session.audioTracks = ordered
+                        let liveID = liveTrackID ?? ordered.first(where: { $0.kind == .liveRecording })?.id
+                        if let liveID, let liveDelta = deltas[liveID], liveDelta != 0 {
+                            recordingTimeOffset += liveDelta
+                        }
+                        var segs = session.segments
+                        var blocks = session.cleanedBlocks
+                        TimelineMerger.shiftTimeline(
+                            segments: &segs, blocks: &blocks,
+                            deltasByTrackID: deltas, legacyLiveTrackID: liveID
+                        )
+                        session.segments = segs
+                        session.cleanedBlocks = blocks
+                    }
+
+                    currentOffset = session.audioTracks.first(where: { $0.id == trackID })?.timelineOffset ?? 0
+                    let shiftedSegments: [TranscriptSegment] = rawCollected.map { s in
+                        var copy = s
+                        copy.startTime += currentOffset
+                        copy.endTime += currentOffset
+                        copy.channel = .file
+                        copy.sourceTrackID = trackID
+                        copy.isFinal = true
+                        return copy
+                    }
+
+                    // Deduplicate overlap join against live segments.
+                    let liveID = liveTrackID ?? session.audioTracks.first(where: { $0.kind == .liveRecording })?.id
+                    let liveSegments = session.segments.filter { seg in
+                        if let liveID { return seg.sourceTrackID == liveID || seg.sourceTrackID == nil }
+                        return seg.sourceTrackID == nil
+                    }
+                    let duplicateLiveIDs = TimelineMerger.findDuplicateJoinSegmentIDs(
+                        backfillSegments: shiftedSegments,
+                        liveSegments: liveSegments
+                    )
+                    if !duplicateLiveIDs.isEmpty {
+                        session.segments.removeAll { duplicateLiveIDs.contains($0.id) }
+                    }
+
+                    // Insert backfilled segments sorted by startTime and persist immediately so retries never lose ASR work.
+                    var mergedSegs = session.segments
+                    mergedSegs.append(contentsOf: shiftedSegments)
+                    mergedSegs.sort { $0.startTime < $1.startTime }
+                    session.segments = mergedSegs
+                    updateAutoTitle()
+                    saveNow()
+
+                    segmentsToWash = shiftedSegments
                 }
 
-                let currentOffset = session.audioTracks.first(where: { $0.id == trackID })?.timelineOffset ?? 0
-                let shiftedSegments: [TranscriptSegment] = rawCollected.map { s in
-                    var copy = s
-                    copy.startTime += currentOffset
-                    copy.endTime += currentOffset
-                    copy.channel = .file
-                    copy.sourceTrackID = trackID
-                    copy.isFinal = true
-                    return copy
-                }
-
-                // Deduplicate overlap join against live segments.
-                let liveID = liveTrackID ?? session.audioTracks.first(where: { $0.kind == .liveRecording })?.id
-                let liveSegments = session.segments.filter { seg in
-                    if let liveID { return seg.sourceTrackID == liveID || seg.sourceTrackID == nil }
-                    return seg.sourceTrackID == nil
-                }
-                let duplicateLiveIDs = TimelineMerger.findDuplicateJoinSegmentIDs(
-                    backfillSegments: shiftedSegments,
-                    liveSegments: liveSegments
-                )
-                if !duplicateLiveIDs.isEmpty {
-                    session.segments.removeAll { duplicateLiveIDs.contains($0.id) }
-                }
-
-                // Insert backfilled segments sorted by startTime.
-                var mergedSegs = session.segments
-                mergedSegs.append(contentsOf: shiftedSegments)
-                mergedSegs.sort { $0.startTime < $1.startTime }
-                session.segments = mergedSegs
-                updateAutoTitle()
-
-                // Step 2: Low-priority batch organize (wash) for backfilled segments.
+                // Step 2: Low-priority batch organize (wash) for uncovered backfilled segments.
                 updateTrack(id: trackID) { t in
                     t.status = .washing
-                    t.progress = 0.58
+                    t.progress = max(t.progress, 0.58)
+                    t.errorMessage = nil
                 }
 
-                if !shiftedSegments.isEmpty, ensureWriterReady(silent: true, slots: [chunkSummarySlot]) {
-                    let style = session.cleaningStyle
-                    let config = chunkingConfig
-                    let glossary = session.sessionGlossaryTerms
-                    let slot = chunkSummarySlot
+                let style = session.cleaningStyle
+                let config = chunkingConfig
+                let glossary = session.sessionGlossaryTerms
+                let slot = chunkSummarySlot
+                let warningCollector = BatchWarningCollector()
+
+                if !segmentsToWash.isEmpty {
+                    guard ensureWriterReady(silent: true, slots: [slot]) else {
+                        throw BackfillPipelineError.writerNotReady
+                    }
+
                     let priorSummary = session.priorContextSummary
                     let priorBlockText = session.cleanedBlocks
-                        .filter { $0.startTime < currentOffset }
+                        .filter { $0.startTime < (segmentsToWash.first?.startTime ?? currentOffset) }
                         .sorted { $0.startTime < $1.startTime }
                         .last?.text ?? ""
                     let previousContext = WritingPipeline.extractTailSentences(from: priorBlockText)
+                    let owner = self
 
                     try await pipeline.washSegmentsInBatches(
-                        segments: shiftedSegments,
+                        segments: segmentsToWash,
                         style: style,
                         config: config,
                         sessionGlossary: glossary,
@@ -1450,7 +1627,7 @@ final class AppState {
                             hopToMain {
                                 guard owner.session.id == sessionID else { return }
                                 owner.updateTrack(id: trackID) { t in
-                                    t.progress = min(0.86, max(t.progress, t.progress + 0.04))
+                                    t.progress = min(0.86, max(t.progress, t.progress + 0.03))
                                 }
                             }
                         },
@@ -1467,36 +1644,46 @@ final class AppState {
                                     owner.session.segments[i].isSentToWriter = true
                                 }
                             }
+                        },
+                        continueOnBatchError: true,
+                        onBatchWarning: { warning in
+                            Task { await warningCollector.append(warning) }
                         }
                     )
+                }
 
-                    try Task.checkCancellation()
-                    guard session.id == sessionID else { return }
+                try Task.checkCancellation()
+                guard session.id == sessionID else { return }
 
-                    // Step 3: Summarize this backfilled track to enrich live `priorContextSummary`.
+                let batchWarnings = await warningCollector.all()
+                let trackBlocks = session.cleanedBlocks
+                    .filter { $0.sourceTrackID == trackID }
+                    .sorted { $0.startTime < $1.startTime }
+
+                if !segmentsToWash.isEmpty && trackBlocks.isEmpty {
+                    throw BackfillPipelineError.allBatchesFailed(batchWarnings.first ?? "")
+                }
+
+                // Step 3: Summarize this backfilled track to enrich live `priorContextSummary`.
+                if !trackBlocks.isEmpty, ensureWriterReady(silent: true, slots: [slot]) {
                     updateTrack(id: trackID) { t in
                         t.status = .summarizing
                         t.progress = 0.90
                     }
 
-                    let trackBlocks = session.cleanedBlocks
-                        .filter { $0.sourceTrackID == trackID }
-                        .sorted { $0.startTime < $1.startTime }
-                    if !trackBlocks.isEmpty {
-                        let summary = try await pipeline.summarizeBackfillTrack(
-                            blocks: trackBlocks,
-                            trackName: trackName,
-                            existingSummary: session.priorContextSummary,
-                            config: config,
-                            sessionGlossary: glossary,
-                            slot: slot
-                        )
-                        if session.id == sessionID {
-                            let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !cleanSummary.isEmpty {
-                                updateTrack(id: trackID) { $0.summaryText = cleanSummary }
-                                session.priorContextSummary = cleanSummary
-                            }
+                    let summary = try await pipeline.summarizeBackfillTrack(
+                        blocks: trackBlocks,
+                        trackName: trackName,
+                        existingSummary: session.priorContextSummary,
+                        config: config,
+                        sessionGlossary: glossary,
+                        slot: slot
+                    )
+                    if session.id == sessionID {
+                        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleanSummary.isEmpty {
+                            updateTrack(id: trackID) { $0.summaryText = cleanSummary }
+                            session.priorContextSummary = cleanSummary
                         }
                     }
                 }
@@ -1505,6 +1692,12 @@ final class AppState {
                     t.status = .completed
                     t.progress = 1.0
                     t.errorMessage = nil
+                }
+                if !batchWarnings.isEmpty {
+                    errorBanner = "前置录音「\(trackName)」已整理大部分内容，\(batchWarnings.count) 个批次遇限（可点击重试补齐剩余）。"
+                    lastFailedRetryAction = { [weak self] in
+                        self?.washPendingTranscript()
+                    }
                 }
                 completedAny = true
                 saveNow()
@@ -1523,6 +1716,9 @@ final class AppState {
                     t.errorMessage = error.localizedDescription
                 }
                 errorBanner = "前置录音「\(trackName)」补录失败：\(error.localizedDescription)"
+                lastFailedRetryAction = { [weak self] in
+                    self?.retryBackfillTrack(id: trackID)
+                }
             }
         }
 
@@ -1752,6 +1948,11 @@ final class AppState {
     private func resetTransientStateForSessionSwitch() {
         blocksSinceLastMinutesConsolidation = 0
         newlyBackfilledBlockCount = 0
+        readingViewMode = .readable
+        highlightedRawSegmentID = nil
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
+        lastFailedRetryAction = nil
         liveTrackID = session.audioTracks.first(where: { $0.kind == .liveRecording })?.id
         recordingTimeOffset = 0
         playback.stop()
@@ -1901,7 +2102,10 @@ final class AppState {
             guard session.id == sessionID else { return false }
             if r.minutes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 setOutput(existing, for: mode)
-                if !userCancelledWriter { errorBanner = "会议纪要归并失败：返回为空" }
+                if !userCancelledWriter {
+                    errorBanner = "会议纪要归并失败：返回为空"
+                    lastFailedRetryAction = { [weak self] in self?.consolidateMeetingMinutesNow() }
+                }
                 return false
             }
             setOutput(r.minutes, for: mode)
@@ -1912,6 +2116,7 @@ final class AppState {
                 setOutput(existing, for: mode)
                 if !(userCancelledWriter || error is CancellationError) {
                     errorBanner = "会议纪要归并失败：\(error.localizedDescription)"
+                    lastFailedRetryAction = { [weak self] in self?.consolidateMeetingMinutesNow() }
                 }
             }
             return false
@@ -2013,23 +2218,44 @@ final class AppState {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
+    func copyReadableNotesToClipboard(includeTimestamps: Bool = false) {
+        let text = SessionStore.exportReadableMarkdown(session: session, includeTimestamps: includeTimestamps)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func exportReadableNotesMarkdown(includeTimestamps: Bool = false) {
+        let text = SessionStore.exportReadableMarkdown(session: session, includeTimestamps: includeTimestamps)
+        presentSaveMarkdownPanel(title: "导出整理笔记", suffix: "_整理笔记", content: text)
+    }
+
+    func exportRawTranscriptMarkdown() {
+        let text = SessionStore.exportRawTranscriptMarkdown(session: session)
+        presentSaveMarkdownPanel(title: "导出逐字原稿", suffix: "_逐字原稿", content: text)
+    }
+
     func exportMarkdown() {
         exportMarkdown(includeTranscript: exportIncludeTranscript, includeReadable: exportIncludeReadable)
     }
 
     func exportMarkdown(includeTranscript: Bool, includeReadable: Bool) {
+        let text = SessionStore.exportMarkdown(session: session, includeTranscript: includeTranscript,
+                                               includeReadable: includeReadable)
+        presentSaveMarkdownPanel(title: "导出文稿", suffix: "", content: text)
+    }
+
+    private func presentSaveMarkdownPanel(title: String, suffix: String, content: String) {
         let panel = NSSavePanel()
-        panel.title = "导出文稿"
+        panel.title = title
         panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
         panel.canCreateDirectories = true
         let safeTitle = (session.title.isEmpty ? Self.defaultSessionTitle : session.title)
             .replacingOccurrences(of: "/", with: "-")
-        panel.nameFieldStringValue = "\(safeTitle).md"
+        panel.nameFieldStringValue = "\(safeTitle)\(suffix).md"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let text = SessionStore.exportMarkdown(session: session, includeTranscript: includeTranscript,
-                                               includeReadable: includeReadable)
         do {
-            try text.write(to: url, atomically: true, encoding: .utf8)
+            try content.write(to: url, atomically: true, encoding: .utf8)
         } catch {
             errorBanner = "导出失败：\(error.localizedDescription)"
         }

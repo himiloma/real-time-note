@@ -4,43 +4,70 @@ import SwiftUI
 struct MainWorkspaceView: View {
     @Environment(AppState.self) private var state
     @State private var columnVisibility: NavigationSplitViewVisibility = .doubleColumn
+    @State private var showAudioPopover = false
 
     var body: some View {
+        @Bindable var state = state
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SessionSidebarView()
-                .navigationSplitViewColumnWidth(min: 200, ideal: 236, max: 320)
+                .navigationSplitViewColumnWidth(min: 208, ideal: 240, max: 320)
         } detail: {
             VStack(spacing: 0) {
                 BannerStackView()
-                HSplitView {
-                    TranscriptPaneView()
-                        .frame(minWidth: 420, idealWidth: 680)
-                        .layoutPriority(1)
-                    if state.showDraftPane {
-                        DraftPaneView()
-                            .frame(minWidth: 360, idealWidth: 430)
-                    }
-                }
+                TranscriptPaneView()
+            }
+            .inspector(isPresented: $state.showDraftPane) {
+                DraftPaneView()
+                    .inspectorColumnWidth(min: 360, ideal: 430, max: 580)
             }
         }
         .navigationTitle("")
         .toolbar {
-            // 1. Left: compact subtle session title next to native sidebar toggle
-            ToolbarItem(placement: .navigation) {
-                Text(state.session.title.isEmpty ? AppState.defaultSessionTitle : state.session.title)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: 180, alignment: .leading)
+            // Center: Native Liquid Glass recording group (source picker + start/stop)
+            ToolbarItemGroup(placement: .principal) {
+                Button {
+                    showAudioPopover.toggle()
+                } label: {
+                    Image(systemName: sourceIcon)
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(state.isRecording ? Color.red : Color.primary)
+                }
+                .popover(isPresented: $showAudioPopover, arrowEdge: .bottom) {
+                    AudioInputPopoverView()
+                }
+                .help("音源：\(state.selectedSourceMode.displayName) · 识别语言：\(state.selectedLanguage.displayName)")
+
+                Button {
+                    state.toggleRecording()
+                } label: {
+                    if state.isRecording {
+                        HStack(spacing: 6) {
+                            BreathingDot()
+                            Text("停止")
+                                .fontWeight(.medium)
+                            if let startDate = state.recordingStartDate {
+                                TimelineView(.periodic(from: startDate, by: 1)) { ctx in
+                                    Text(formatTimestamp(max(0, ctx.date.timeIntervalSince(startDate))))
+                                        .font(.callout.monospacedDigit())
+                                }
+                            }
+                        }
+                        .foregroundStyle(.red)
+                    } else {
+                        Label {
+                            Text("开始记录")
+                        } icon: {
+                            Image(systemName: "record.circle")
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+                .tint(state.isRecording ? .red : nil)
+                .disabled(state.isImportingFile)
+                .help(recordingTooltip)
             }
 
-            // 2. Center: Combined Recording Capsule [音源图标 ▾ | ● 开始记录]
-            ToolbarItem(placement: .principal) {
-                RecordingCapsuleView()
-            }
-
-            // 3. Right 1: Unified `+` Menu
+            // Right: Unified `+` Menu
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button {
@@ -72,109 +99,26 @@ struct MainWorkspaceView: View {
                 .help("导入音视频、接续补录或新建笔记")
             }
 
-            // 4. Right 2: Toggle Right Draft Pane (◧)
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        state.showDraftPane.toggle()
-                    }
-                } label: {
-                    Image(systemName: "sidebar.right")
-                        .foregroundStyle(state.showDraftPane ? Color.accentColor : Color.secondary)
-                }
-                .help(state.showDraftPane ? "收起智能文稿" : "展开智能文稿")
-            }
-
-            // 5. Right 3: Settings (⚙)
+            // Right: Settings
             ToolbarItem(placement: .primaryAction) {
                 SettingsLink {
                     Image(systemName: "gearshape")
                 }
                 .help("打开设置 (⌘,)")
             }
-        }
-    }
-}
 
-// MARK: - Combined Recording Capsule
-
-private struct RecordingCapsuleView: View {
-    @Environment(AppState.self) private var state
-    @State private var showAudioPopover = false
-
-    var body: some View {
-        HStack(spacing: 0) {
-            // Left half: source icon + chevron -> popover for source / language / live levels
-            Button {
-                showAudioPopover.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: sourceIcon)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(state.isRecording ? Color.red : Color.secondary)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.leading, 11)
-                .padding(.trailing, 8)
-                .frame(height: 28)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .popover(isPresented: $showAudioPopover, arrowEdge: .bottom) {
-                AudioInputPopoverView()
-            }
-            .help("切换音源与识别语言")
-
-            Rectangle()
-                .fill(Color.primary.opacity(0.12))
-                .frame(width: 1, height: 15)
-
-            // Right half: one-click start/stop recording
-            Button {
-                state.toggleRecording()
-            } label: {
-                HStack(spacing: 6) {
-                    if state.isRecording {
-                        BreathingDot()
-                        Text("停止记录")
-                            .font(.system(size: 12.5, weight: .medium))
-                        if let startDate = state.recordingStartDate {
-                            TimelineView(.periodic(from: startDate, by: 1)) { ctx in
-                                Text(formatTimestamp(max(0, ctx.date.timeIntervalSince(startDate))))
-                                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                                    .opacity(0.88)
-                            }
-                        }
-                    } else {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 7, height: 7)
-                        Text("开始记录")
-                            .font(.system(size: 12.5, weight: .medium))
+            // Right: Native Inspector Toggle
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        state.showDraftPane.toggle()
                     }
+                } label: {
+                    Image(systemName: "sidebar.right")
                 }
-                .padding(.leading, 9)
-                .padding(.trailing, 12)
-                .frame(height: 28)
-                .foregroundStyle(state.isRecording ? Color.white : Color.primary)
-                .background(state.isRecording ? Color.red : Color.clear)
-                .contentShape(Rectangle())
+                .help(state.showDraftPane ? "收起智能文稿" : "展开智能文稿")
             }
-            .buttonStyle(.plain)
-            .disabled(state.isImportingFile)
         }
-        .background(
-            Capsule()
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(state.isRecording ? Color.red.opacity(0.45) : Color.primary.opacity(0.12), lineWidth: 1)
-        )
-        .help(capsuleTooltip)
     }
 
     private var sourceIcon: String {
@@ -185,7 +129,7 @@ private struct RecordingCapsuleView: View {
         }
     }
 
-    private var capsuleTooltip: String {
+    private var recordingTooltip: String {
         var parts = [state.isRecording ? "停止记录 (⌘R)" : "开始记录 (⌘R)"]
         parts.append("语音引擎：\(state.selectedEngineKind.displayName)")
         if let ms = state.lastLatencyMs {
@@ -195,15 +139,17 @@ private struct RecordingCapsuleView: View {
     }
 }
 
+// MARK: - Recording Helpers
+
 private struct BreathingDot: View {
     @State private var pulse = false
 
     var body: some View {
         Circle()
-            .fill(Color.white)
+            .fill(Color.red)
             .frame(width: 7, height: 7)
             .opacity(pulse ? 0.35 : 1.0)
-            .scaleEffect(pulse ? 0.85 : 1.05)
+            .scaleEffect(pulse ? 0.85 : 1.08)
             .onAppear {
                 withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
                     pulse = true
@@ -263,7 +209,7 @@ private struct AudioInputPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 240)
+        .frame(width: 244)
     }
 }
 
@@ -297,7 +243,7 @@ struct LevelMeterView: View {
     }
 }
 
-// MARK: - Sidebar
+// MARK: - Native Sidebar
 
 struct SessionSidebarView: View {
     @Environment(AppState.self) private var state
@@ -314,82 +260,31 @@ struct SessionSidebarView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if !state.history.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("搜索笔记", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(.callout)
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.05)))
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
-            }
-
-            List(selection: Binding<UUID?>(
-                get: { state.session.id },
-                set: { newID in
-                    guard let newID, let target = state.history.first(where: { $0.id == newID }) else { return }
-                    state.loadSession(target)
-                })
-            ) {
-                Section("历史笔记") {
-                    ForEach(filteredHistory) { item in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 4) {
-                                Text(item.title.isEmpty ? AppState.defaultSessionTitle : item.title)
-                                    .lineLimit(1)
-                                    .font(.callout.weight(.medium))
-                                Spacer(minLength: 2)
-                                if item.audioTracks.count > 1 {
-                                    Image(systemName: "clock.arrow.circlepath")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .help("含前置补录录音")
-                                }
-                            }
-                            HStack(spacing: 5) {
-                                Text(item.updatedAt, format: .dateTime.month().day().hour().minute())
-                                if !item.cleanedBlocks.isEmpty {
-                                    Text("· \(item.cleanedBlocks.count) 段")
-                                } else if !item.segments.isEmpty {
-                                    Text("· \(item.segments.count) 句")
-                                }
-                            }
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 2)
+        List(selection: Binding<UUID?>(
+            get: { state.session.id },
+            set: { newID in
+                guard let newID, let target = state.history.first(where: { $0.id == newID }) else { return }
+                state.loadSession(target)
+            })
+        ) {
+            Section("笔记") {
+                ForEach(filteredHistory) { item in
+                    sidebarRow(item)
                         .tag(Optional(item.id))
                         .contextMenu {
                             Button("删除", role: .destructive) { pendingDelete = item }
                         }
-                    }
                 }
             }
-            .overlay {
-                if state.history.isEmpty {
-                    ContentUnavailableView("暂无历史笔记", systemImage: "note.text",
-                                           description: Text("开始记录或导入音视频后会自动保存"))
-                } else if filteredHistory.isEmpty {
-                    ContentUnavailableView.search(text: searchText)
-                }
+        }
+        .listStyle(.sidebar)
+        .searchable(text: $searchText, placement: .sidebar, prompt: "搜索笔记")
+        .overlay {
+            if state.history.isEmpty {
+                ContentUnavailableView("暂无历史笔记", systemImage: "note.text",
+                                       description: Text("开始记录或导入音视频后会自动保存"))
+            } else if filteredHistory.isEmpty {
+                ContentUnavailableView.search(text: searchText)
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -435,12 +330,59 @@ struct SessionSidebarView: View {
             Text("此操作无法撤销。")
         }
     }
+
+    private func sidebarRow(_ item: NoteSession) -> some View {
+        let hasFailedBackfill = item.audioTracks.contains { $0.kind == .backfillFile && $0.status == .failed }
+        let duration = sessionDuration(item)
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(item.title.isEmpty ? AppState.defaultSessionTitle : item.title)
+                    .lineLimit(1)
+                    .font(.callout.weight(.medium))
+                Spacer(minLength: 4)
+                if hasFailedBackfill {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 7, height: 7)
+                        .help("有前置录音补录失败，打开笔记可重试")
+                } else if item.audioTracks.count > 1 {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .help("含前置补录录音")
+                }
+            }
+            HStack(spacing: 4) {
+                Text(item.updatedAt, format: .dateTime.month().day().hour().minute())
+                if duration >= 1 {
+                    Text("· \(formatTimestamp(duration))")
+                        .monospacedDigit()
+                } else if !item.cleanedBlocks.isEmpty {
+                    Text("· \(item.cleanedBlocks.count) 段")
+                } else if !item.segments.isEmpty {
+                    Text("· \(item.segments.count) 句")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func sessionDuration(_ item: NoteSession) -> TimeInterval {
+        let trackEnd = item.audioTracks.map { $0.timelineOffset + max(0, $0.duration) }.max() ?? 0
+        let segEnd = item.segments.map(\.endTime).max() ?? 0
+        let blockEnd = item.cleanedBlocks.map(\.endTime).max() ?? 0
+        return max(trackEnd, segEnd, blockEnd)
+    }
 }
 
 // MARK: - On-Demand Slim Banners
 
 struct BannerStackView: View {
     @Environment(AppState.self) private var state
+    @Environment(\.openSettings) private var openSettings
     @State private var dismissedAgyKey: String?
     @State private var dismissedEngineKey: String?
 
@@ -456,10 +398,26 @@ struct BannerStackView: View {
                 backfillCompletedBanner
             }
 
-            // 3. Error alert
+            // 3. Actionable Error Alert (Retry + Switch Model + Dismiss)
             if let msg = state.errorBanner {
                 BannerView(icon: "exclamationmark.triangle.fill", tint: .red, message: msg,
-                           onDismiss: { state.errorBanner = nil }) { EmptyView() }
+                           onDismiss: { state.errorBanner = nil }) {
+                    HStack(spacing: 8) {
+                        if state.lastFailedRetryAction != nil {
+                            Button("重试") {
+                                state.triggerLastFailedRetry()
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                        }
+                        Button("切换模型…") {
+                            state.settingsTab = "models"
+                            openSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                }
             }
 
             // 4. Antigravity auth alert (only if an active model uses Antigravity and needs attention)
@@ -474,6 +432,11 @@ struct BannerStackView: View {
                             Button("登录 Antigravity") { AntigravityBridge.openLoginInTerminal() }
                                 .controlSize(.small)
                         }
+                        Button("切换模型…") {
+                            state.settingsTab = "models"
+                            openSettings()
+                        }
+                        .controlSize(.small)
                         Button("重新检测") { state.refreshAgyStatus() }
                             .controlSize(.small)
                     }
@@ -640,7 +603,7 @@ struct BannerView<Actions: View>: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
-        .background(tint.opacity(0.10))
+        .background(tint.opacity(0.09))
         .overlay(alignment: .bottom) { Divider() }
     }
 }

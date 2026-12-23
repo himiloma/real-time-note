@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Right pane: clean layer-3 intelligent document workspace.
+/// Right inspector pane: authentic native macOS 26 intelligent document workspace.
 struct DraftPaneView: View {
     @Environment(AppState.self) private var state
     @State private var showRaw = false
@@ -23,7 +23,9 @@ struct DraftPaneView: View {
     var body: some View {
         VStack(spacing: 0) {
             modeBar
-            if mode == .meetingMinutes {
+            if Self.secondaryModes.contains(mode) {
+                secondaryModeSubBar
+            } else if mode == .meetingMinutes {
                 minutesSubBar
             }
             Divider()
@@ -37,7 +39,6 @@ struct DraftPaneView: View {
             Divider()
             actionBar
         }
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
         .confirmationDialog("清空「\(mode.displayName)」的内容？", isPresented: $confirmClear, titleVisibility: .visible) {
             Button("清空", role: .destructive) { state.clearDraft() }
             Button("取消", role: .cancel) {}
@@ -71,79 +72,95 @@ struct DraftPaneView: View {
         }
     }
 
-    // MARK: - Top Mode Bar (3 Primary Pills + 更多 ▾)
+    // MARK: - Top Mode Bar (Native Segmented Control + Compact More Menu)
 
     private var modeBar: some View {
         let isSecondaryActive = Self.secondaryModes.contains(mode)
         let secondaryHasAnyOutput = Self.secondaryModes.contains { !state.output(for: $0).isEmpty }
 
-        return HStack(spacing: 6) {
-            ForEach(Self.primaryModes) { m in
-                let selected = (m == mode)
-                let hasOutput = !state.output(for: m).isEmpty
-                Button {
-                    state.selectedWritingMode = m
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(m.displayName)
-                        if hasOutput {
-                            Circle()
-                                .fill(selected ? Color.white.opacity(0.9) : Color.green)
-                                .frame(width: 5, height: 5)
-                        }
-                    }
-                    .font(.system(size: 12.5, weight: selected ? .medium : .regular))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(selected ? Color.accentColor : Color.secondary.opacity(0.11)))
-                    .foregroundStyle(selected ? Color.white : Color.primary)
+        let primarySelection = Binding<WritingMode?>(
+            get: { Self.primaryModes.contains(mode) ? mode : nil },
+            set: { if let selected = $0 { state.selectedWritingMode = selected } }
+        )
+
+        return HStack(spacing: 8) {
+            Picker("文稿类型", selection: primarySelection) {
+                ForEach(Self.primaryModes) { m in
+                    let hasOutput = !state.output(for: m).isEmpty
+                    Text(hasOutput ? "\(m.displayName) ·" : m.displayName)
+                        .tag(Optional(m))
                 }
-                .buttonStyle(.plain)
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.regular)
 
             Menu {
-                ForEach(Self.secondaryModes) { m in
-                    let hasOutput = !state.output(for: m).isEmpty
-                    Button {
-                        state.selectedWritingMode = m
-                    } label: {
-                        HStack {
-                            Text(hasOutput ? "\(m.displayName) · 已有文稿" : m.displayName)
-                            if m == mode {
-                                Image(systemName: "checkmark")
+                Section("更多文稿类型") {
+                    ForEach(Self.secondaryModes) { m in
+                        let hasOutput = !state.output(for: m).isEmpty
+                        Button {
+                            state.selectedWritingMode = m
+                        } label: {
+                            HStack {
+                                Label(
+                                    hasOutput ? "\(m.displayName)（已有内容）" : m.displayName,
+                                    systemImage: modeIcon(m)
+                                )
+                                if m == mode {
+                                    Image(systemName: "checkmark")
+                                }
                             }
                         }
                     }
                 }
             } label: {
-                HStack(spacing: 4) {
-                    Text(isSecondaryActive ? mode.displayName : "更多")
-                    if !isSecondaryActive && secondaryHasAnyOutput {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: isSecondaryActive ? "ellipsis.circle.fill" : "ellipsis.circle")
+                        .font(.body)
+                        .foregroundStyle(isSecondaryActive ? Color.accentColor : Color.secondary)
+                        .frame(width: 24, height: 22)
+                    if secondaryHasAnyOutput {
                         Circle()
                             .fill(Color.green)
-                            .frame(width: 5, height: 5)
-                    } else if isSecondaryActive && !state.output(for: mode).isEmpty {
-                        Circle()
-                            .fill(Color.white.opacity(0.9))
-                            .frame(width: 5, height: 5)
+                            .frame(width: 5.5, height: 5.5)
+                            .offset(x: 1, y: 1)
                     }
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
                 }
-                .font(.system(size: 12.5, weight: isSecondaryActive ? .medium : .regular))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(isSecondaryActive ? Color.accentColor : Color.secondary.opacity(0.11)))
-                .foregroundStyle(isSecondaryActive ? Color.white : Color.primary)
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-
-            Spacer(minLength: 0)
+            .help("更多文稿类型：完整润色稿、采访实录、自定义")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - Active Secondary Mode Indicator (Native, subtle)
+
+    private var secondaryModeSubBar: some View {
+        HStack(spacing: 6) {
+            Label(mode.displayName, systemImage: modeIcon(mode))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+            if !draft.isEmpty {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 5, height: 5)
+            }
+            Spacer()
+            Menu("切换类型") {
+                ForEach(Self.secondaryModes) { m in
+                    Button(m.displayName) { state.selectedWritingMode = m }
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .font(.caption)
+            .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
     }
 
     // MARK: - Meeting Minutes Inline Sub-Bar (ONLY in .meetingMinutes)
@@ -202,13 +219,13 @@ struct DraftPaneView: View {
                 get: { state.session.draftMarkdown },
                 set: { state.setActiveDraft($0) }))
                 .font(.system(size: 13.5, design: .monospaced))
-                .lineSpacing(5)
+                .lineSpacing(5.5)
                 .scrollContentBackground(.hidden)
                 .padding(16)
-                .background(Color(nsColor: .textBackgroundColor))
+                .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
         } else if draft.isEmpty {
             VStack(spacing: 14) {
-                Image(systemName: "doc.text")
+                Image(systemName: modeIcon(mode))
                     .font(.system(size: 28, weight: .ultraLight))
                     .foregroundStyle(.tertiary)
                 Text("尚未生成「\(mode.displayName)」")
@@ -234,8 +251,8 @@ struct DraftPaneView: View {
         } else {
             ScrollView {
                 MarkdownView(source: draft)
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 20)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 18)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
@@ -338,6 +355,17 @@ struct DraftPaneView: View {
         .padding(.vertical, 8)
         .background(.bar)
     }
+
+    private func modeIcon(_ m: WritingMode) -> String {
+        switch m {
+        case .meetingMinutes: return "list.bullet.clipboard"
+        case .newsArticle: return "newspaper"
+        case .deepSummary: return "lightbulb"
+        case .polishTranscript: return "doc.plaintext"
+        case .interviewTranscript: return "bubble.left.and.bubble.right"
+        case .custom: return "slider.horizontal.3"
+        }
+    }
 }
 
 // MARK: - Native Markdown Renderer
@@ -430,14 +458,14 @@ struct MarkdownView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(blocks) { item in
                 switch item.block {
                 case .heading(let level, let text):
                     inline(text)
                         .font(headingFont(level))
                         .fontWeight(.semibold)
-                        .padding(.top, level <= 2 ? 10 : 5)
+                        .padding(.top, level <= 2 ? 12 : 6)
                 case .taskItem(let indent, let checked, let text):
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Image(systemName: checked ? "checkmark.square.fill" : "square")
@@ -445,7 +473,7 @@ struct MarkdownView: View {
                             .foregroundStyle(checked ? Color.accentColor : Color.secondary)
                         inline(text)
                             .font(.system(size: 14))
-                            .lineSpacing(5)
+                            .lineSpacing(6.5)
                     }
                     .padding(.leading, CGFloat(indent) * 16 + 4)
                 case .bullet(let indent, let text):
@@ -453,7 +481,7 @@ struct MarkdownView: View {
                         Text("•").foregroundStyle(.secondary)
                         inline(text)
                             .font(.system(size: 14))
-                            .lineSpacing(5)
+                            .lineSpacing(6.5)
                     }
                     .padding(.leading, CGFloat(indent) * 16 + 4)
                 case .numbered(let num, let text):
@@ -461,7 +489,7 @@ struct MarkdownView: View {
                         Text(num).monospacedDigit().foregroundStyle(.secondary)
                         inline(text)
                             .font(.system(size: 14))
-                            .lineSpacing(5)
+                            .lineSpacing(6.5)
                     }
                     .padding(.leading, 4)
                 case .quote(let text):
@@ -471,7 +499,7 @@ struct MarkdownView: View {
                             .frame(width: 3)
                         inline(text)
                             .font(.system(size: 14))
-                            .lineSpacing(5)
+                            .lineSpacing(6.5)
                             .foregroundStyle(.secondary)
                     }
                 case .code(let text):
@@ -485,7 +513,7 @@ struct MarkdownView: View {
                 case .paragraph(let text):
                     inline(text)
                         .font(.system(size: 14))
-                        .lineSpacing(5.5)
+                        .lineSpacing(6.5)
                 case .blank:
                     Color.clear.frame(height: 3)
                 }

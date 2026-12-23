@@ -622,6 +622,119 @@ final class WritingPipeline: @unchecked Sendable {
         return s
     }
 
+    // MARK: Transient error classification & retry
+
+    /// Delays (in seconds) between retry attempts on transient provider errors (up to `1 + retryDelaysSeconds.count` attempts).
+    /// Tests may override to `[0, 0]` for instant execution.
+    nonisolated(unsafe) static var retryDelaysSeconds: [Double] = [1.5, 3.5]
+
+    private static let authStatusRegex = try? NSRegularExpression(pattern: #"(?<!\d)(401|403)(?!\d)"#)
+    private static let transientStatusRegex = try? NSRegularExpression(pattern: #"(?<!\d)(429|500|502|503|504)(?!\d)"#)
+
+    /// Returns `true` for transient provider/network/server errors that are safe to retry automatically.
+    static func isTransientError(_ error: Error) -> Bool {
+        if error is CancellationError || Task.isCancelled { return false }
+
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled, .userAuthenticationRequired, .userCancelledAuthentication, .badURL, .unsupportedURL:
+                return false
+            case .timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotFindHost,
+                 .cannotConnectToHost, .dnsLookupFailed, .secureConnectionFailed, .badServerResponse:
+                return true
+            default:
+                break
+            }
+        }
+
+        if let pipeError = error as? WritingPipelineError {
+            switch pipeError {
+            case .noContent: return false
+            case .emptyResponse: return true
+            case .agent: break // inspect message below
+            }
+        }
+
+        if let localError = error as? LocalModelError {
+            switch localError {
+            case .emptyPath, .pathNotFound, .unknownFormat, .runtimeMissing,
+                 .customRuntimeInvalid, .noFreePort, .launchFailed, .exitedEarly:
+                return false
+            case .startTimeout:
+                return true
+            }
+        }
+
+        if let openAIError = error as? OpenAICompatibleError {
+            switch openAIError {
+            case .invalidURL:
+                return false
+            case .timedOut, .network, .cannotConnect:
+                return true
+            case .http(let status, let snippet):
+                if status == 401 || status == 403 { return false }
+                if status == 408 || status == 429 || (500...504).contains(status) { return true }
+                if looksLikeAuthErrorText(snippet) { return false }
+                return looksLikeTransientErrorText(snippet)
+            }
+        }
+
+        if let agyError = error as? AgyBridgeError {
+            switch agyError {
+            case .notInstalled, .launchFailed:
+                return false
+            case .noResult:
+                return true
+            case .processFailed(let msg):
+                return !looksLikeAuthErrorText(msg)
+            case .agentFailed(let msg):
+                if looksLikeAuthErrorText(msg) { return false }
+                return looksLikeTransientErrorText(msg)
+            }
+        }
+
+        let combined = error.localizedDescription + "\n" + String(describing: error)
+        if looksLikeAuthErrorText(combined) { return false }
+        return looksLikeTransientErrorText(combined)
+    }
+
+    private static func looksLikeAuthErrorText(_ text: String) -> Bool {
+        if AntigravityBridge.looksLikeAuthProblem(text) { return true }
+        let lower = text.lowercased()
+        let authMarkers = [
+            "agy login", "尚未登录", "未登录", "forbidden", "invalid api key", "invalid_api_key", "permission denied"
+        ]
+        if authMarkers.contains(where: { lower.contains($0) }) { return true }
+        if let re = authStatusRegex,
+           re.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func looksLikeTransientErrorText(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let transientMarkers = [
+            "not recognized as a known model",
+            "invalid model selection",
+            "timed out",
+            "timeout",
+            "超时",
+            "connection reset",
+            "temporarily unavailable",
+            "rate limit",
+            "network",
+            "网络错误",
+            "emptyresponse"
+        ]
+        if transientMarkers.contains(where: { lower.contains($0) }) { return true }
+        if let re = transientStatusRegex,
+           re.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil {
+            return true
+        }
+        return false
+    }
+
     // MARK: Single provider call (serialized)
 
     private func runCall(provider: any DraftingProvider, system: String, user: String, conversationId: String?,
@@ -633,12 +746,14 @@ final class WritingPipeline: @unchecked Sendable {
             try Task.checkCancellation()
             if currentGeneration() != startGeneration { throw CancellationError() }
             setActive(provider)
-            let result = try await withTaskCancellationHandler {
-                try await self.consume(provider: provider, system: system, user: user,
-                                       conversationId: conversationId, onPartial: onPartial)
-            } onCancel: {
-                provider.cancelCurrent()
-            }
+            let result = try await streamWithRetry(
+                provider: provider,
+                system: system,
+                user: user,
+                conversationId: conversationId,
+                generation: startGeneration,
+                onPartial: onPartial
+            )
             setActive(nil)
             await gate.release()
             return result
@@ -647,6 +762,59 @@ final class WritingPipeline: @unchecked Sendable {
             await gate.release()
             throw error
         }
+    }
+
+    private func streamWithRetry(
+        provider: any DraftingProvider,
+        system: String,
+        user: String,
+        conversationId: String?,
+        generation startGeneration: Int,
+        onPartial: (@Sendable (String) -> Void)?
+    ) async throws -> (text: String, conversationId: String?) {
+        let delays = Self.retryDelaysSeconds
+        let maxAttempts = 1 + delays.count
+        var lastError: Error?
+
+        for attempt in 0..<maxAttempts {
+            try Task.checkCancellation()
+            if currentGeneration() != startGeneration { throw CancellationError() }
+            do {
+                return try await withTaskCancellationHandler {
+                    try await self.consume(provider: provider, system: system, user: user,
+                                           conversationId: conversationId, onPartial: onPartial)
+                } onCancel: {
+                    provider.cancelCurrent()
+                }
+            } catch {
+                lastError = error
+                if error is CancellationError || Task.isCancelled || currentGeneration() != startGeneration {
+                    throw error
+                }
+                let isLastAttempt = (attempt >= maxAttempts - 1)
+                guard !isLastAttempt, Self.isTransientError(error) else {
+                    throw error
+                }
+                let delay = delays[attempt]
+                if delay > 0 {
+                    try await sleepCooperatively(seconds: delay, generation: startGeneration)
+                }
+            }
+        }
+        throw lastError ?? WritingPipelineError.emptyResponse
+    }
+
+    private func sleepCooperatively(seconds: Double, generation startGeneration: Int) async throws {
+        var remaining = seconds
+        while remaining > 0 {
+            try Task.checkCancellation()
+            if currentGeneration() != startGeneration { throw CancellationError() }
+            let step = min(remaining, 0.1)
+            try await Task.sleep(nanoseconds: UInt64((step * 1_000_000_000).rounded()))
+            remaining -= step
+        }
+        try Task.checkCancellation()
+        if currentGeneration() != startGeneration { throw CancellationError() }
     }
 
     private func consume(provider: any DraftingProvider, system: String, user: String, conversationId: String?,
@@ -852,25 +1020,51 @@ final class WritingPipeline: @unchecked Sendable {
         sourceTrackID: UUID? = nil,
         priority: PipelinePriority = .high,
         onProgress: @escaping @Sendable (String) -> Void,
-        onBlock: @escaping @Sendable (CleanedBlock) -> Void
+        onBlock: @escaping @Sendable (CleanedBlock) -> Void,
+        continueOnBatchError: Bool = true,
+        onBatchWarning: (@Sendable (String) -> Void)? = nil
     ) async throws {
         let batches = Self.batchSegmentsForWashing(segments)
         guard !batches.isEmpty else { throw WritingPipelineError.noContent }
+        let total = batches.count
         var tail = previousContext
+        var consecutiveFailures = 0
+        var failedBatches = 0
+        var succeededBatches = 0
+        var lastError: Error?
+
         for (idx, batch) in batches.enumerated() {
             try Task.checkCancellation()
-            onProgress("正在洗稿 (\(idx + 1)/\(batches.count))...")
-            let washed = try await washChunk(segments: batch, style: style, previousContext: tail,
-                                             priorContextSummary: priorContextSummary,
-                                             config: config, sessionGlossary: sessionGlossary, slot: slot,
-                                             priority: priority, onPartial: { _ in })
-            let block = CleanedBlock(startTime: batch.first?.startTime ?? 0,
-                                     endTime: batch.last?.endTime ?? 0,
-                                     topic: washed.topic, text: washed.text,
-                                     sourceSegmentIDs: batch.map(\.id), style: style,
-                                     sourceTrackID: sourceTrackID)
-            onBlock(block)
-            tail = Self.extractTailSentences(from: washed.text)
+            let batchIndex = idx + 1
+            onProgress("正在洗稿 (\(batchIndex)/\(total))...")
+            do {
+                let washed = try await washChunk(segments: batch, style: style, previousContext: tail,
+                                                 priorContextSummary: priorContextSummary,
+                                                 config: config, sessionGlossary: sessionGlossary, slot: slot,
+                                                 priority: priority, onPartial: { _ in })
+                let block = CleanedBlock(startTime: batch.first?.startTime ?? 0,
+                                         endTime: batch.last?.endTime ?? 0,
+                                         topic: washed.topic, text: washed.text,
+                                         sourceSegmentIDs: batch.map(\.id), style: style,
+                                         sourceTrackID: sourceTrackID)
+                onBlock(block)
+                tail = Self.extractTailSentences(from: washed.text)
+                succeededBatches += 1
+                consecutiveFailures = 0
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw error }
+                guard continueOnBatchError else { throw error }
+                consecutiveFailures += 1
+                failedBatches += 1
+                lastError = error
+                onBatchWarning?("第 \(batchIndex)/\(total) 批整理失败已跳过，完成后可点击「整理剩余」补齐：\(error.localizedDescription)")
+                if consecutiveFailures >= 3 || (total == 1 && succeededBatches == 0) {
+                    throw error
+                }
+            }
+        }
+        if succeededBatches == 0, failedBatches > 0, let lastError {
+            throw lastError
         }
     }
 

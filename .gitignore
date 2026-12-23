@@ -13,6 +13,7 @@ DerivedData/
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
 
-# macOS
+# macOS & local exports
 .DS_Store
 ._*
+exports/

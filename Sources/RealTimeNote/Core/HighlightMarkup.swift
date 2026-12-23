@@ -12,6 +12,12 @@ struct ParsedHighlightPiece: Equatable, Sendable {
     var level: HighlightLevel?
 }
 
+/// One structured section inside a CleanedBlock after parsing `block.topic` and any inline `【话题】...` lines.
+struct CleanedTopicSection: Equatable, Sendable {
+    var heading: String?
+    var body: String
+}
+
 /// Pure helpers for inline highlight markup. Three tolerant marker families:
 ///  - `**text**`  -> `boldLevel` (fault-tolerant default for single-colour / small models; Markdown bold)
 ///  - `==text==`  -> yellow
@@ -255,6 +261,59 @@ enum HighlightMarkup {
             }
         }
         return result
+    }
+
+    // MARK: Inline topic-section parsing
+
+    /// Splits a cleaned block (its optional leading `initialTopic` plus any inline `【话题】...` lines inside `text`)
+    /// into structured sections so neither UI nor Markdown exports ever leak raw `【话题】` tags.
+    static func splitTopicSections(initialTopic: String?, text: String) -> [CleanedTopicSection] {
+        var sections: [CleanedTopicSection] = []
+        var currentHeading: String? = {
+            let t = (initialTopic ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }()
+        var currentLines: [String] = []
+
+        func flush() {
+            let body = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty || currentHeading != nil {
+                sections.append(CleanedTopicSection(heading: currentHeading, body: body))
+            }
+            currentHeading = nil
+            currentLines = []
+        }
+
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if let extracted = extractTopicHeading(fromLine: trimmed) {
+                let hasBody = currentLines.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                if hasBody || currentHeading != nil {
+                    flush()
+                }
+                currentHeading = extracted
+            } else {
+                currentLines.append(rawLine)
+            }
+        }
+        flush()
+        // Drop empty-body orphan headings only if nothing was parsed; otherwise keep meaningful sections
+        let nonEmpty = sections.filter { !$0.body.isEmpty || $0.heading != nil }
+        return nonEmpty
+    }
+
+    private static func extractTopicHeading(fromLine trimmed: String) -> String? {
+        let prefixes = ["【话题】", "[话题]", "话题：", "话题:"]
+        for prefix in prefixes where trimmed.hasPrefix(prefix) {
+            var rest = String(trimmed.dropFirst(prefix.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " ：:-\t"))
+            rest = stripMarkers(rest).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty && rest.count <= 60 {
+                return rest
+            }
+        }
+        return nil
     }
 
     // MARK: Internals
