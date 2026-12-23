@@ -1,0 +1,18 @@
+# Secrets & local deploy keys (NEVER commit)
+.secrets/
+*.key
+*.pem
+id_ed25519*
+id_rsa*
+
+# SwiftPM & Xcode builds
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# macOS
+.DS_Store
+._*
