@@ -141,17 +141,17 @@ private struct DocumentHeaderView: View {
 
     var body: some View {
         @Bindable var state = state
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             TextField(AppState.defaultSessionTitle, text: $state.session.title)
                 .textFieldStyle(.plain)
-                .font(.system(size: 26, weight: .bold))
+                .font(.system(size: 28, weight: .bold))
 
             // Single calm, well-spaced metadata & local-action row
             HStack(spacing: 10) {
                 // Left metadata
                 HStack(spacing: 8) {
                     Text(state.session.createdAt, format: .dateTime.month().day().hour().minute())
-                        .font(.caption)
+                        .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
 
                     if showsTracksPill {
@@ -160,12 +160,12 @@ private struct DocumentHeaderView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: hasFailedBackfill ? "exclamationmark.circle.fill" : "clock.arrow.circlepath")
-                                    .font(.caption2)
+                                    .font(.system(size: 11.5))
                                 Text(hasFailedBackfill ? "前置补录失败 · 重试" : multiTrackPillLabel)
-                                    .font(.caption.weight(hasFailedBackfill ? .medium : .regular))
+                                    .font(.system(size: 12.5, weight: hasFailedBackfill ? .medium : .regular))
                             }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
                             .background(
                                 Capsule().fill(hasFailedBackfill
                                                ? Color.orange.opacity(0.14)
@@ -180,18 +180,18 @@ private struct DocumentHeaderView: View {
                         .help(hasFailedBackfill ? "查看失败音轨并一键重试" : "查看多轨时间线与前情摘要")
                     } else if state.totalSessionDuration > 0 {
                         Text("· \(formatTimestamp(state.totalSessionDuration))")
-                            .font(.caption.monospacedDigit())
+                            .font(.system(size: 12.5).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
 
                     // Tiny unobtrusive status chips ONLY when active
                     if state.chunkingConfig.enableLiveHighlight {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             Circle()
                                 .fill(state.chunkingConfig.highlightColorScheme == .red ? Color.red : Color.yellow)
-                                .frame(width: 5.5, height: 5.5)
+                                .frame(width: 6, height: 6)
                             Text("高亮")
-                                .font(.caption2)
+                                .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
                         .help("实时重点高亮已开启（可在右侧「…」菜单调整）")
@@ -203,7 +203,7 @@ private struct DocumentHeaderView: View {
                             showGlossary = true
                         } label: {
                             Text("热词 \(state.session.sessionGlossaryTerms.count)")
-                                .font(.caption2)
+                                .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
@@ -636,12 +636,12 @@ private struct EditorialBlockView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text(formatTimestamp(block.startTime))
-                            .font(.caption.monospacedDigit())
+                            .font(.system(size: 12.5).monospacedDigit())
                         if isFromBackfill {
                             Text("前置")
-                                .font(.system(size: 10))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
+                                .font(.system(size: 11.5))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
                                 .background(Capsule().fill(Color.secondary.opacity(0.12)))
                         }
                     }
@@ -660,9 +660,9 @@ private struct EditorialBlockView: View {
             if isEditing {
                 VStack(alignment: .trailing, spacing: 8) {
                     TextEditor(text: $editText)
-                        .font(.system(size: 15))
-                        .lineSpacing(6.5)
-                        .frame(minHeight: 100)
+                        .font(.system(size: 16))
+                        .lineSpacing(8)
+                        .frame(minHeight: 110)
                         .scrollContentBackground(.hidden)
                         .padding(10)
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.03)))
@@ -681,24 +681,24 @@ private struct EditorialBlockView: View {
                     }
                 }
             } else {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     ForEach(Array(sections.enumerated()), id: \.offset) { idx, section in
-                        VStack(alignment: .leading, spacing: 7) {
+                        VStack(alignment: .leading, spacing: 8) {
                             if let heading = section.heading, !heading.isEmpty {
                                 HStack(alignment: .center, spacing: 9) {
-                                    RoundedRectangle(cornerRadius: 1.25)
+                                    RoundedRectangle(cornerRadius: 1.5)
                                         .fill(Color.accentColor.opacity(0.65))
-                                        .frame(width: 2.5, height: 16)
+                                        .frame(width: 3, height: 18)
                                     Text(heading)
-                                        .font(.system(size: 15.5, weight: .semibold))
+                                        .font(.system(size: 16.5, weight: .semibold))
                                         .foregroundStyle(.primary)
                                 }
-                                .padding(.top, idx == 0 ? 0 : 8)
+                                .padding(.top, idx == 0 ? 0 : 10)
                             }
                             if !section.body.isEmpty {
-                                Text(HighlightedText.attributed(section.body, scheme: state.chunkingConfig.highlightColorScheme, fontSize: 15))
-                                    .font(.system(size: 15))
-                                    .lineSpacing(7.5)
+                                Text(HighlightedText.attributed(section.body, scheme: state.chunkingConfig.highlightColorScheme, fontSize: 16))
+                                    .font(.system(size: 16))
+                                    .lineSpacing(8.5)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .textSelection(.enabled)
                                     .onTapGesture(count: 2) { beginEdit() }
@@ -947,19 +947,19 @@ private struct StreamingEditorialBlockView: View {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
                 Text(status.isEmpty ? "正在整理笔记…" : status)
-                    .font(.caption)
+                    .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
             ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
                 if let heading = section.heading, !heading.isEmpty {
                     Text(heading)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 16.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
                 if !section.body.isEmpty {
                     Text(HighlightMarkup.stripMarkers(section.body))
-                        .font(.system(size: 15))
-                        .lineSpacing(7.5)
+                        .font(.system(size: 16))
+                        .lineSpacing(8.5)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1108,24 +1108,24 @@ private struct RawTranscriptFullView: View {
                 state.playAudio(at: seg.startTime)
             } label: {
                 Text(formatTimestamp(seg.startTime))
-                    .font(.caption.monospacedDigit())
+                    .font(.system(size: 12.5).monospacedDigit())
             }
             .buttonStyle(.plain)
             .foregroundStyle(state.hasPlayableAudio ? Color.accentColor : Color.secondary)
-            .frame(width: 48, alignment: .leading)
+            .frame(width: 54, alignment: .leading)
             .help("从 \(formatTimestamp(seg.startTime)) 回放音频")
 
             Text(channelShortLabel(seg.channel, isBackfill: isBackfill))
-                .font(.caption2)
+                .font(.system(size: 11.5))
                 .padding(.horizontal, 6)
-                .padding(.vertical, 1.5)
+                .padding(.vertical, 2)
                 .background(Capsule().fill(channelColor(seg.channel, isBackfill: isBackfill).opacity(0.12)))
                 .foregroundStyle(channelColor(seg.channel, isBackfill: isBackfill))
 
             if editingID == seg.id {
                 TextField("", text: $editText, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 14.5))
+                    .font(.system(size: 15))
                     .focused($editFocused)
                     .onSubmit { commitEdit() }
                     .onExitCommand { editingID = nil }
@@ -1134,8 +1134,8 @@ private struct RawTranscriptFullView: View {
                     }
             } else {
                 Text(seg.text)
-                    .font(.system(size: 14.5))
-                    .lineSpacing(5)
+                    .font(.system(size: 15))
+                    .lineSpacing(6)
                     .italic(!seg.isFinal)
                     .foregroundStyle(seg.isFinal ? Color.primary : Color.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1146,9 +1146,9 @@ private struct RawTranscriptFullView: View {
 
             if let lvl = seg.highlightLevel {
                 Text("约匹配重点")
-                    .font(.system(size: 10, weight: .medium))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
                     .background(Capsule().fill(lvl == .red ? Color.red.opacity(0.14) : Color.yellow.opacity(0.28)))
                     .foregroundStyle(lvl == .red ? Color(nsColor: .systemRed) : Color.primary)
             }
@@ -1275,7 +1275,7 @@ private struct FloatingGlassActivityPill: View {
             .buttonStyle(.borderless)
 
             Text("\(formatTimestamp(scrubbing ? scrubTime : pb.currentTime)) / \(formatTimestamp(pb.duration))")
-                .font(.caption.monospacedDigit())
+                .font(.system(size: 12.5).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .fixedSize()
 
@@ -1331,7 +1331,7 @@ private struct FloatingGlassActivityPill: View {
                 }
 
             Text(current?.text ?? "正在聆听…")
-                .font(.callout)
+                .font(.system(size: 13.5))
                 .italic(current?.isFinal == false)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -1348,14 +1348,14 @@ private struct FloatingGlassActivityPill: View {
                                 .frame(width: geo.size.width * CGFloat(min(1, Double(pending) / Double(threshold))))
                         }
                     }
-                    .frame(width: 48, height: 3)
+                    .frame(width: 48, height: 3.5)
                     .help("待整理 \(pending) 字（达到 \(threshold) 字自动整理）")
 
                     Button("立即整理 ⌘↩") {
                         state.flushPendingChunkManually()
                     }
                     .buttonStyle(.borderless)
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
                     .disabled(state.isGeneratingDraft)
                     .fixedSize()

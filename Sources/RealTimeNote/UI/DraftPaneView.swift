@@ -9,9 +9,6 @@ struct DraftPaneView: View {
     @State private var copiedFeedback = false
     @State private var showConversationSheet = false
 
-    private static let primaryModes: [WritingMode] = [.meetingMinutes, .newsArticle, .deepSummary]
-    private static let secondaryModes: [WritingMode] = [.polishTranscript, .interviewTranscript, .custom]
-
     private var mode: WritingMode { state.selectedWritingMode }
     private var draft: String { state.session.draftMarkdown }
 
@@ -22,12 +19,7 @@ struct DraftPaneView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            modeBar
-            if Self.secondaryModes.contains(mode) {
-                secondaryModeSubBar
-            } else if mode == .meetingMinutes {
-                minutesSubBar
-            }
+            unifiedHeaderBar
             Divider()
 
             if state.isGeneratingDraft {
@@ -72,141 +64,110 @@ struct DraftPaneView: View {
         }
     }
 
-    // MARK: - Top Mode Bar (Native Segmented Control + Compact More Menu)
+    // MARK: - Unified Constant-Height Single-Row Header (Zero Layout Jump!)
 
-    private var modeBar: some View {
-        let isSecondaryActive = Self.secondaryModes.contains(mode)
-        let secondaryHasAnyOutput = Self.secondaryModes.contains { !state.output(for: $0).isEmpty }
+    private var unifiedHeaderBar: some View {
+        @Bindable var state = state
+        let generatedCount = WritingMode.allCases.filter { !state.output(for: $0).isEmpty }.count
 
-        let primarySelection = Binding<WritingMode?>(
-            get: { Self.primaryModes.contains(mode) ? mode : nil },
-            set: { if let selected = $0 { state.selectedWritingMode = selected } }
-        )
-
-        return HStack(spacing: 8) {
-            Picker("文稿类型", selection: primarySelection) {
-                ForEach(Self.primaryModes) { m in
-                    let hasOutput = !state.output(for: m).isEmpty
-                    Text(hasOutput ? "\(m.displayName) ·" : m.displayName)
-                        .tag(Optional(m))
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.regular)
-
+        return HStack(spacing: 10) {
+            // Left: Equal-peer document type menu (all 6 modes in one clear flat hierarchy)
             Menu {
-                Section("更多文稿类型") {
-                    ForEach(Self.secondaryModes) { m in
-                        let hasOutput = !state.output(for: m).isEmpty
-                        Button {
-                            state.selectedWritingMode = m
-                        } label: {
-                            HStack {
-                                Label(
-                                    hasOutput ? "\(m.displayName)（已有内容）" : m.displayName,
-                                    systemImage: modeIcon(m)
-                                )
-                                if m == mode {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
+                Section("实时结构化") {
+                    modeMenuButton(.meetingMinutes)
+                }
+                Section("成稿输出") {
+                    modeMenuButton(.newsArticle)
+                    modeMenuButton(.deepSummary)
+                    modeMenuButton(.polishTranscript)
+                    modeMenuButton(.interviewTranscript)
+                }
+                Section("其他") {
+                    modeMenuButton(.custom)
                 }
             } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: isSecondaryActive ? "ellipsis.circle.fill" : "ellipsis.circle")
-                        .font(.body)
-                        .foregroundStyle(isSecondaryActive ? Color.accentColor : Color.secondary)
-                        .frame(width: 24, height: 22)
-                    if secondaryHasAnyOutput {
+                HStack(spacing: 6) {
+                    Image(systemName: modeIcon(mode))
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                    Text(mode.displayName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    if !draft.isEmpty {
                         Circle()
                             .fill(Color.green)
-                            .frame(width: 5.5, height: 5.5)
-                            .offset(x: 1, y: 1)
+                            .frame(width: 6, height: 6)
                     }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("更多文稿类型：完整润色稿、采访实录、自定义")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-
-    // MARK: - Active Secondary Mode Indicator (Native, subtle)
-
-    private var secondaryModeSubBar: some View {
-        HStack(spacing: 6) {
-            Label(mode.displayName, systemImage: modeIcon(mode))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.primary)
-            if !draft.isEmpty {
-                Circle()
-                    .fill(Color.green)
-                    .frame(width: 5, height: 5)
-            }
-            Spacer()
-            Menu("切换类型") {
-                ForEach(Self.secondaryModes) { m in
-                    Button(m.displayName) { state.selectedWritingMode = m }
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .font(.caption)
-            .fixedSize()
-        }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 8)
-    }
-
-    // MARK: - Meeting Minutes Inline Sub-Bar (ONLY in .meetingMinutes)
-
-    private var minutesSubBar: some View {
-        @Bindable var state = state
-        return HStack(spacing: 10) {
-            Toggle("实时更新", isOn: $state.chunkingConfig.liveMergeMeetingMinutes)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.caption)
-
-            if state.chunkingConfig.liveMergeMeetingMinutes && !state.chunkSlotIsStrong {
-                Text("小模型增量追加中")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            .help("切换智能文稿类型（当前已生成 \(generatedCount) 份文稿）")
 
             Spacer(minLength: 6)
 
-            Button {
-                state.consolidateMeetingMinutesNow()
-            } label: {
-                Label("强模型归并", systemImage: "arrow.triangle.merge")
-                    .font(.caption)
+            // Right: Mode-specific lightweight controls on the SAME fixed row (zero vertical jump)
+            if mode == .meetingMinutes {
+                Toggle("实时更新", isOn: $state.chunkingConfig.liveMergeMeetingMinutes)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.system(size: 12.5))
+                    .help(state.chunkSlotIsStrong
+                          ? "录音整理新段落后自动增量更新会议纪要"
+                          : "轻量模型增量追加要点，可随时点击右侧「归并」由深度模型统一整理")
+
+                Button {
+                    state.consolidateMeetingMinutesNow()
+                } label: {
+                    Label("归并", systemImage: "arrow.triangle.merge")
+                        .font(.system(size: 12.5))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(state.isGeneratingDraft || draft.isEmpty || state.session.cleanedBlocks.isEmpty)
+                .help("由深度撰稿模型对会议纪要进行全局去重、议题归并与待办刷新")
+            } else if generatedCount > 1 {
+                Text("已生成 \(generatedCount) 种文稿")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(state.isGeneratingDraft || draft.isEmpty || state.session.cleanedBlocks.isEmpty)
-            .help("由深度撰稿模型对会议纪要进行全局去重、议题归并与待办刷新")
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 12)
+        .frame(height: 46)
+    }
+
+    private func modeMenuButton(_ m: WritingMode) -> some View {
+        let hasOutput = !state.output(for: m).isEmpty
+        return Button {
+            state.selectedWritingMode = m
+        } label: {
+            HStack {
+                Label(hasOutput ? "\(m.displayName) · 已有文稿" : m.displayName, systemImage: modeIcon(m))
+                if m == mode {
+                    Image(systemName: "checkmark")
+                }
+            }
+        }
     }
 
     private var streamingStrip: some View {
         HStack(spacing: 8) {
-            ProgressView().controlSize(.mini)
+            ProgressView().controlSize(.small)
             Text(state.writerStatusMessage.isEmpty ? "正在生成文稿…" : state.writerStatusMessage)
-                .font(.caption)
+                .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 6)
+        .padding(.vertical, 7)
         .background(Color.accentColor.opacity(0.06))
     }
 
@@ -218,22 +179,22 @@ struct DraftPaneView: View {
             TextEditor(text: Binding(
                 get: { state.session.draftMarkdown },
                 set: { state.setActiveDraft($0) }))
-                .font(.system(size: 13.5, design: .monospaced))
-                .lineSpacing(5.5)
+                .font(.system(size: 14.5, design: .monospaced))
+                .lineSpacing(6)
                 .scrollContentBackground(.hidden)
                 .padding(16)
                 .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
         } else if draft.isEmpty {
             VStack(spacing: 14) {
                 Image(systemName: modeIcon(mode))
-                    .font(.system(size: 28, weight: .ultraLight))
+                    .font(.system(size: 32, weight: .ultraLight))
                     .foregroundStyle(.tertiary)
                 Text("尚未生成「\(mode.displayName)」")
-                    .font(.callout.weight(.medium))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.secondary)
                 if state.session.cleanedBlocks.isEmpty && !state.hasTranscript {
                     Text("开始记录或导入音视频后，即可一键生成结构化文稿。")
-                        .font(.caption)
+                        .font(.system(size: 13))
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
                 }
@@ -243,6 +204,7 @@ struct DraftPaneView: View {
                     Text("生成「\(mode.displayName)」")
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
                 .disabled(state.isGeneratingDraft || !(state.hasTranscript || !state.session.cleanedBlocks.isEmpty))
                 .padding(.top, 2)
             }
@@ -270,14 +232,14 @@ struct DraftPaneView: View {
                 } label: {
                     Label("停止", systemImage: "stop.fill")
                 }
-                .controlSize(.small)
+                .controlSize(.regular)
             } else {
                 Button {
                     state.generateFullDraft(isFinalPolish: false)
                 } label: {
                     Label(draft.isEmpty ? "生成" : "重新生成", systemImage: "sparkles")
                 }
-                .controlSize(.small)
+                .controlSize(.regular)
                 .disabled(!(state.hasTranscript || !state.session.cleanedBlocks.isEmpty))
 
                 Button {
@@ -285,7 +247,7 @@ struct DraftPaneView: View {
                 } label: {
                     Label("审校", systemImage: "checkmark.seal")
                 }
-                .controlSize(.small)
+                .controlSize(.regular)
                 .disabled(draft.isEmpty)
             }
 
@@ -301,7 +263,7 @@ struct DraftPaneView: View {
             } label: {
                 Label(copiedFeedback ? "已复制" : "复制", systemImage: copiedFeedback ? "checkmark" : "doc.on.doc")
             }
-            .controlSize(.small)
+            .controlSize(.regular)
             .disabled(draft.isEmpty)
 
             Menu {
@@ -314,7 +276,7 @@ struct DraftPaneView: View {
             } primaryAction: {
                 state.exportMarkdown()
             }
-            .controlSize(.small)
+            .controlSize(.regular)
             .fixedSize()
             .disabled(draft.isEmpty && state.session.cleanedBlocks.isEmpty && state.session.segments.isEmpty)
 
@@ -343,7 +305,7 @@ struct DraftPaneView: View {
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
-                    .font(.callout)
+                    .font(.system(size: 15))
                     .foregroundStyle(.secondary)
             }
             .menuStyle(.borderlessButton)
@@ -352,7 +314,7 @@ struct DraftPaneView: View {
             .help("更多文稿选项")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
         .background(.bar)
     }
 
@@ -467,29 +429,29 @@ struct MarkdownView: View {
                         .fontWeight(.semibold)
                         .padding(.top, level <= 2 ? 12 : 6)
                 case .taskItem(let indent, let checked, let text):
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: checked ? "checkmark.square.fill" : "square")
-                            .font(.caption)
+                            .font(.system(size: 13.5))
                             .foregroundStyle(checked ? Color.accentColor : Color.secondary)
                         inline(text)
-                            .font(.system(size: 14))
-                            .lineSpacing(6.5)
+                            .font(.system(size: 15))
+                            .lineSpacing(7)
                     }
                     .padding(.leading, CGFloat(indent) * 16 + 4)
                 case .bullet(let indent, let text):
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text("•").foregroundStyle(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("•").font(.system(size: 15)).foregroundStyle(.secondary)
                         inline(text)
-                            .font(.system(size: 14))
-                            .lineSpacing(6.5)
+                            .font(.system(size: 15))
+                            .lineSpacing(7)
                     }
                     .padding(.leading, CGFloat(indent) * 16 + 4)
                 case .numbered(let num, let text):
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(num).monospacedDigit().foregroundStyle(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(num).font(.system(size: 15)).monospacedDigit().foregroundStyle(.secondary)
                         inline(text)
-                            .font(.system(size: 14))
-                            .lineSpacing(6.5)
+                            .font(.system(size: 15))
+                            .lineSpacing(7)
                     }
                     .padding(.leading, 4)
                 case .quote(let text):
@@ -498,13 +460,13 @@ struct MarkdownView: View {
                             .fill(Color.secondary.opacity(0.4))
                             .frame(width: 3)
                         inline(text)
-                            .font(.system(size: 14))
-                            .lineSpacing(6.5)
+                            .font(.system(size: 15))
+                            .lineSpacing(7)
                             .foregroundStyle(.secondary)
                     }
                 case .code(let text):
                     Text(text)
-                        .font(.system(.callout, design: .monospaced))
+                        .font(.system(size: 13.5, design: .monospaced))
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.10)))
@@ -512,10 +474,10 @@ struct MarkdownView: View {
                     Divider().padding(.vertical, 4)
                 case .paragraph(let text):
                     inline(text)
-                        .font(.system(size: 14))
-                        .lineSpacing(6.5)
+                        .font(.system(size: 15))
+                        .lineSpacing(7)
                 case .blank:
-                    Color.clear.frame(height: 3)
+                    Color.clear.frame(height: 4)
                 }
             }
         }
@@ -523,10 +485,10 @@ struct MarkdownView: View {
 
     private func headingFont(_ level: Int) -> Font {
         switch level {
-        case 1: return .system(size: 20)
-        case 2: return .system(size: 16.5)
-        case 3: return .system(size: 15)
-        default: return .system(size: 14)
+        case 1: return .system(size: 21)
+        case 2: return .system(size: 17.5)
+        case 3: return .system(size: 16)
+        default: return .system(size: 15)
         }
     }
 }

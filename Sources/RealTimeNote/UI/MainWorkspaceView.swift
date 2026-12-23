@@ -293,7 +293,7 @@ struct SessionSidebarView: View {
                     state.newSession()
                 } label: {
                     Label("新建笔记", systemImage: "square.and.pencil")
-                        .font(.callout)
+                        .font(.system(size: 13.5))
                 }
                 .buttonStyle(.borderless)
                 .disabled(state.isRecording || state.isImportingFile || state.isBackfilling)
@@ -335,11 +335,11 @@ struct SessionSidebarView: View {
         let hasFailedBackfill = item.audioTracks.contains { $0.kind == .backfillFile && $0.status == .failed }
         let duration = sessionDuration(item)
 
-        return VStack(alignment: .leading, spacing: 3) {
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text(item.title.isEmpty ? AppState.defaultSessionTitle : item.title)
                     .lineLimit(1)
-                    .font(.callout.weight(.medium))
+                    .font(.system(size: 14, weight: .medium))
                 Spacer(minLength: 4)
                 if hasFailedBackfill {
                     Circle()
@@ -348,7 +348,7 @@ struct SessionSidebarView: View {
                         .help("有前置录音补录失败，打开笔记可重试")
                 } else if item.audioTracks.count > 1 {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(.caption2)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .help("含前置补录录音")
                 }
@@ -364,10 +364,10 @@ struct SessionSidebarView: View {
                     Text("· \(item.segments.count) 句")
                 }
             }
-            .font(.caption2)
+            .font(.system(size: 12))
             .foregroundStyle(.secondary)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 
     private func sessionDuration(_ item: NoteSession) -> TimeInterval {
@@ -487,15 +487,15 @@ struct BannerStackView: View {
             ProgressView()
                 .controlSize(.mini)
             Text("后台补录前置录音：\(active?.displayName ?? "处理中")")
-                .font(.caption.weight(.medium))
+                .font(.system(size: 12.5, weight: .medium))
                 .lineLimit(1)
                 .truncationMode(.middle)
             Text("· \(stageLabel)")
-                .font(.caption)
+                .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
             if queuedCount > 1 {
                 Text("（剩余 \(queuedCount) 个文件）")
-                    .font(.caption2)
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
@@ -503,21 +503,21 @@ struct BannerStackView: View {
                 .frame(width: 110)
                 .controlSize(.small)
             Text("\(Int((state.backfillOverallProgress * 100).rounded()))%")
-                .font(.caption2.monospacedDigit())
+                .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 30, alignment: .trailing)
+                .frame(width: 34, alignment: .trailing)
             Button {
                 state.cancelBackfill()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption2)
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.borderless)
             .help("取消后台补录")
         }
         .padding(.horizontal, 14)
-        .frame(height: 28)
+        .frame(height: 32)
         .background(Color.accentColor.opacity(0.08))
         .overlay(alignment: .bottom) { Divider() }
     }
@@ -584,9 +584,9 @@ struct BannerView<Actions: View>: View {
         HStack(spacing: 10) {
             Image(systemName: icon)
                 .foregroundStyle(tint)
-                .font(.callout)
+                .font(.system(size: 13.5))
             Text(message)
-                .font(.callout)
+                .font(.system(size: 13))
                 .lineLimit(2)
                 .textSelection(.enabled)
             Spacer(minLength: 8)

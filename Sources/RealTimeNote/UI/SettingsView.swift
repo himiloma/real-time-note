@@ -960,10 +960,30 @@ private struct WritingTemplatesSettingsTab: View {
 // MARK: - Tab 5: 关于
 
 private struct AboutSettingsTab: View {
-    private var appVersion: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        return "版本 \(short) (\(build))"
+    @State private var copiedEnv = false
+    @State private var showAcknowledgements = false
+
+    private var shortVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+    }
+
+    private var buildVersion: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+    }
+
+    private var environmentSummary: String {
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        var size = 0
+        sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
+        var chip = "Apple Silicon"
+        if size > 0 {
+            var buf = [CChar](repeating: 0, count: size)
+            if sysctlbyname("machdep.cpu.brand_string", &buf, &size, nil, 0) == 0 {
+                let decoded = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !decoded.isEmpty { chip = decoded }
+            }
+        }
+        return "RealTimeNote \(shortVersion) (\(buildVersion)) · macOS \(os) · \(chip)"
     }
 
     private var dataDirectoryURL: URL {
@@ -972,72 +992,112 @@ private struct AboutSettingsTab: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                VStack(spacing: 10) {
-                    appIconView
-                    Text("RealTimeNote")
-                        .font(.title2.weight(.bold))
-                    Text(appVersion)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Text("面向 Apple Silicon 的本地低延迟语音转写与 AI 实时撰稿工作台")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(.top, 12)
+        VStack(spacing: 0) {
+            Spacer(minLength: 28)
 
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 10) {
-                        infoRow("语音识别引擎", value: "macOS SpeechAnalyzer · WhisperKit (CoreML / ANE)")
-                        Divider()
-                        infoRow("音频采集与媒体", value: "AVAudioEngine · ScreenCaptureKit · AVFoundation")
-                        Divider()
-                        infoRow("智能撰稿后端", value: "Antigravity (agy) · 本地模型路径 · OpenAI 兼容服务")
-                        Divider()
-                        infoRow("数据存储", value: "全部会话与音频默认仅保存在本机")
+            VStack(spacing: 12) {
+                appIconView
+
+                Text("RealTimeNote")
+                    .font(.system(size: 24, weight: .bold))
+                    .padding(.top, 4)
+
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(environmentSummary, forType: .string)
+                    copiedEnv = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.6))
+                        copiedEnv = false
                     }
-                    .padding(6)
+                } label: {
+                    Text(copiedEnv ? "已复制系统环境信息" : "版本 \(shortVersion) (\(buildVersion))")
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundStyle(copiedEnv ? Color.accentColor : Color.secondary)
                 }
+                .buttonStyle(.plain)
+                .help("点击复制版本与系统环境信息")
 
-                HStack(spacing: 12) {
-                    Button {
-                        if let url = URL(string: "https://github.com/himiloma/real-time-note") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    } label: {
-                        Label("GitHub 仓库", systemImage: "link")
-                    }
-                    .controlSize(.regular)
+                Text("本地听写，即时成稿。")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+            }
 
-                    Button {
-                        try? FileManager.default.createDirectory(at: dataDirectoryURL, withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(dataDirectoryURL)
-                    } label: {
-                        Label("打开本地数据目录", systemImage: "folder")
+            HStack(spacing: 12) {
+                Button {
+                    if let url = URL(string: "https://github.com/himiloma/real-time-note") {
+                        NSWorkspace.shared.open(url)
                     }
-                    .controlSize(.regular)
+                } label: {
+                    Label("GitHub 仓库", systemImage: "link")
                 }
+                .controlSize(.large)
 
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("开源组件致谢")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text("WhisperKit (Argmax, Inc.) · swift-transformers (Hugging Face) · swift-crypto · swift-collections")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineSpacing(3)
+                Button {
+                    try? FileManager.default.createDirectory(at: dataDirectoryURL, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(dataDirectoryURL)
+                } label: {
+                    Label("打开本地数据", systemImage: "folder")
+                }
+                .controlSize(.large)
+            }
+            .padding(.top, 28)
+
+            Spacer(minLength: 36)
+
+            VStack(spacing: 6) {
+                Text("所有录音与笔记均仅保存在本机")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 6) {
+                    Text("© 2026 himiloma")
+                    Text("·")
+                    Button("开源致谢") {
+                        showAcknowledgements = true
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .underline()
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(.tertiary)
+            }
+            .padding(.bottom, 26)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(isPresented: $showAcknowledgements) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("开源致谢")
+                        .font(.headline)
+                    Spacer()
+                    Button("完成") { showAcknowledgements = false }
+                        .keyboardShortcut(.defaultAction)
+                }
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        acknowledgementItem("WhisperKit", author: "Argmax, Inc. (MIT)", detail: "本地 CoreML / Apple Neural Engine 语音识别框架")
+                        acknowledgementItem("swift-transformers", author: "Hugging Face (Apache 2.0)", detail: "本地模型分词与 Hub 下载支持")
+                        acknowledgementItem("swift-crypto / swift-collections", author: "Apple Inc. (Apache 2.0)", detail: "Swift 官方基础库")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(6)
                 }
             }
-            .padding(.horizontal, 36)
-            .padding(.vertical, 20)
-            .frame(maxWidth: 620)
-            .frame(maxWidth: .infinity)
+            .padding(20)
+            .frame(width: 440, height: 280)
+        }
+    }
+
+    private func acknowledgementItem(_ name: String, author: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(name).font(.system(size: 13.5, weight: .semibold))
+                Text(author).font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+            Text(detail).font(.system(size: 12.5)).foregroundStyle(.secondary)
         }
     }
 
@@ -1048,10 +1108,10 @@ private struct AboutSettingsTab: View {
             Image(nsImage: icon)
                 .resizable()
                 .interpolation(.high)
-                .frame(width: 96, height: 96)
+                .frame(width: 100, height: 100)
         } else {
             ZStack {
-                RoundedRectangle(cornerRadius: 19, style: .continuous)
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: [Color.accentColor.opacity(0.9), Color.indigo.opacity(0.85)],
@@ -1060,23 +1120,11 @@ private struct AboutSettingsTab: View {
                         )
                     )
                 Image(systemName: "waveform.and.mic")
-                    .font(.system(size: 36, weight: .medium))
+                    .font(.system(size: 40, weight: .medium))
                     .foregroundStyle(.white)
             }
-            .frame(width: 84, height: 84)
+            .frame(width: 96, height: 96)
             .shadow(color: Color.accentColor.opacity(0.25), radius: 8, y: 3)
-        }
-    }
-
-    private func infoRow(_ title: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 12)
-            Text(value)
-                .font(.callout)
-                .multilineTextAlignment(.trailing)
         }
     }
 }
